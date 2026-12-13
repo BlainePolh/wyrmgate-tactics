@@ -1,11 +1,14 @@
 /** Headless checks for the rules and combat sim. Run with: npm test */
 import assert from 'node:assert/strict';
-import { CONFIG } from '../src/data/config';
+import { CONFIG, DIFFICULTIES, gateOpens, huntIndex, roundKind } from '../src/data/config';
+import { ENCOUNTERS, MONSTER_LIST } from '../src/data/monsters';
+import { Lobby, YOU } from '../src/game/lobby';
+import { PERSONAS } from '../src/game/rivals';
 import { TRAITS, countTraits } from '../src/data/traits';
 import { UNIT_LIST, unitTraits } from '../src/data/units';
 import { COMPONENTS, FULL_ITEMS, ITEMS, addItem, combineItems } from '../src/data/items';
 import { GameState } from '../src/game/state';
-import { generateEnemyBoard } from '../src/game/opponent';
+import { generateEnemyBoard } from './randomBoard';
 import { CombatSim, type CombatUnitInit } from '../src/sim/combat';
 import { hexDist, neighbors } from '../src/sim/hex';
 import { RNG } from '../src/sim/rng';
@@ -95,9 +98,8 @@ assert.equal(neighbors(3, 3).length, 6);
   assert.equal(g.units.length, 8);
 }
 
-{ // items: cache, equip, fuse, merge on star-up, return on sale
+{ // items: equip, fuse, merge on star-up, return on sale
   const g = new GameState(3); g.gold = 100;
-  assert.equal(g.cache, null, 'no cache in round 1');
   g.shop = ['brannoc', 'brannoc', 'brannoc', 'sylwen', null];
   g.buy(0); g.buy(1);
   g.stash = ['whetstone', 'rivet', 'heartroot', 'moonvial', 'spellshard'];
@@ -112,13 +114,33 @@ assert.equal(neighbors(3, 3).length, 6);
   assert.deepEqual(g.units[0].items, ['sunderer', 'phoenix']);
   assert.ok(g.sell(g.units[0].uid));
   assert.deepEqual(g.stash, ['spellshard', 'sunderer', 'phoenix']);
-  // the cache appears on schedule and blocks battle until a pick is made
-  g.buy(3); g.moveUnit(g.units[0].uid, { zone: 'board', col: 3, row: 4 });
-  const sim = new CombatSim(g.startCombat()!, 1); g.resolveCombat(sim.runToEnd(), sim.units);
-  assert.equal(g.round, 2); assert.equal((g.cache as string[] | null)?.length, 3);
-  assert.equal(g.startCombat(), null, 'must pick from the cache first');
-  assert.ok(g.pickCache(1)); assert.equal(g.stash.length, 4);
-  assert.ok(g.startCombat());
+  // a granted hero arrives with its item; with a full bench it is paid out instead
+  g.grantUnit('vexia', ['rivet']);
+  assert.deepEqual(g.units.map(u => [u.defId, u.items]), [['vexia', ['rivet']]]);
+  for (const id of ['sylwen', 'grusk', 'dorgar', 'pim', 'tilda', 'kettra', 'zugmar', 'aenwyn']) g.grantUnit(id);
+  const gold = g.gold, pool = g.pool['corwin'];
+  g.grantUnit('corwin', ['moonvial']);
+  assert.equal(g.units.length, 9); assert.equal(g.gold, gold + 2); assert.equal(g.pool['corwin'], pool);
+  assert.ok(g.stash.includes('moonvial'));
+}
+
+// --- round schedule, monsters, rivals ---
+{
+  assert.deepEqual([1, 2, 3, 8, 9, 14, 20].map(roundKind), ['hunt', 'hunt', 'rival', 'hunt', 'rival', 'hunt', 'hunt']);
+  assert.deepEqual([1, 2, 8, 14, 20].map(huntIndex), [0, 1, 2, 3, 4]);
+  assert.ok(gateOpens(6) && gateOpens(12) && !gateOpens(8));
+  assert.equal(new Set(MONSTER_LIST.map(m => m.id)).size, MONSTER_LIST.length);
+  for (const e of ENCOUNTERS) {
+    const hexes = new Set(e.monsters.map(m => `${m.col},${m.row}`));
+    assert.equal(hexes.size, e.monsters.length, `${e.name} overlap`);
+    for (const m of e.monsters) assert.ok(MONSTER_LIST.some(d => d.id === m.defId) && m.row >= 0 && m.row <= 3 && m.col >= 0 && m.col <= 6, e.name);
+    assert.ok(e.monsters.some(m => m.loot && 'component' in m.loot), `${e.name} drops a component`);
+  }
+  assert.ok(PERSONAS.length >= CONFIG.lobbySize - 1);
+  assert.equal(new Set(PERSONAS.map(p => p.sigil)).size, PERSONAS.length, 'unique sigils');
+  for (const p of PERSONAS) for (const b of [...p.bonds]) assert.ok(TRAITS[b], `${p.id} bond ${b}`);
+  for (const p of PERSONAS) for (const c of p.items) assert.ok(COMPONENTS.some(x => x.id === c), `${p.id} item ${c}`);
+  assert.ok(!PERSONAS.some(p => UNIT_LIST.some(u => u.name === p.name)), 'rivals are not heroes');
 }
 
 // --- trait counting ---
@@ -196,14 +218,58 @@ assert.deepEqual(countTraits(['aldric', 'caldus']), { human: 2, fighter: 1, pala
   console.log(`avg fight ${(total / N).toFixed(1)}s, timeouts ${draws}/${N}`);
   assert.ok(draws / N < 0.05, 'few timeouts');
 }
-{
-  let wins = 0; const rounds: number[] = [];
+{ // a lobby of eight rivals plays itself out: rules hold every round and exactly one champion remains
+  const total = UNIT_LIST.reduce((n, u) => n + CONFIG.poolSize[u.cost], 0);
+  const lens: number[] = []; let deep = 0, seen = 0;
+  for (let seed = 1; seed <= 12; seed++) {
+    const L = new Lobby(seed, { auto: true });
+    assert.equal(L.seats.length, CONFIG.lobbySize);
+    assert.equal(new Set(L.seats.map(s => s.name)).size, CONFIG.lobbySize);
+    while (!L.over && L.round < 90) {
+      const living = L.living;
+      // the shared pool never leaks or duplicates a hero
+      const held = living.reduce((n, s) => n + s.state.units.reduce((m, u) => m + Math.pow(3, u.star - 1), 0), 0);
+      assert.equal(Object.values(L.pool).reduce((a, b) => a + b, 0) + held, total, `pool conserved, seed ${seed} round ${L.round}`);
+      for (const s of living) {
+        assert.ok(s.state.boardUnits.length <= s.state.teamSize, 'team size respected');
+        assert.ok(s.state.gold >= 0, 'no debt');
+        const hexes = s.state.boardUnits.map(u => u.loc.zone === 'board' ? `${u.loc.col},${u.loc.row}` : '');
+        assert.equal(new Set(hexes).size, hexes.length, 'one hero per hex');
+        for (const u of s.state.boardUnits) assert.ok(u.loc.zone === 'board' && u.loc.row >= 4, 'own half');
+        const foe = L.foes.get(s.id)!;
+        if (L.kind === 'rival') {
+          assert.notEqual(foe.seatId, s.id, 'never fights itself');
+          if (foe.kind === 'rival') assert.equal(L.foes.get(foe.seatId)!.seatId, s.id, 'pairings are mutual');
+          else assert.equal(living.length % 2, 1, 'echoes only with an odd lobby');
+        } else assert.equal(foe.kind, 'hunt');
+      }
+      if (L.round === 15) for (const s of living) { // by mid-game rivals have built toward their own bonds
+        seen++;
+        const counts = countTraits(s.state.boardUnits.map(u => u.defId));
+        if (s.persona!.bonds.some(b => (counts[b] ?? 0) >= 3)) deep++;
+      }
+      L.resolveRound();
+    }
+    assert.ok(L.over, 'campaign ends');
+    assert.deepEqual(L.seats.map(s => s.place).sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8], 'every placing awarded once');
+    lens.push(L.round);
+  }
+  console.log(`rival lobbies: ${Math.min(...lens)}-${Math.max(...lens)} rounds, ${deep}/${seen} rivals three-deep in a signature bond by round 15`);
+  assert.ok(deep / seen > 0.5, 'rivals commit to their builds');
+}
+for (const { name, skill, tithe } of DIFFICULTIES) { // you against seven rivals, played by a naive bot
+  const places: number[] = [];
   for (let seed = 1; seed <= 40; seed++) {
-    const g = new GameState(seed);
-    while (g.phase !== 'over' && g.round < 80) {
-      if (g.cache) g.pickCache(0);
+    const L = new Lobby(seed, { skill, tithe });
+    const g = L.me;
+    assert.equal(L.seats[YOU].persona, null);
+    while (!L.over && L.round < 90) {
+      while (L.draft) { // take the first unclaimed offering on our turn
+        if (L.draftTurn === YOU) assert.ok(L.draftPick(L.draft.offers.findIndex(o => o.takenBy === null)));
+        else L.draftAiPick();
+      }
       // naive bot: keep 10+ gold when possible, buy whatever is affordable, field the priciest heroes
-      for (let i = 0; i < 5; i++) { const id = g.shop[i]; if (id && g.gold - UNIT_LIST.find(u => u.id === id)!.cost >= (g.round > 4 ? 10 : 0)) g.buy(i); }
+      for (let i = 0; i < 5; i++) { const id = g.shop[i]; if (id && g.gold - UNIT_LIST.find(u => u.id === id)!.cost >= (L.round > 4 ? 10 : 0)) g.buy(i); }
       while (g.gold >= 34 && g.level < 9) g.buyXp();
       for (const u of g.boardUnits) g.moveUnit(u.uid, { zone: 'bench', idx: [...Array(9).keys()].find(i => !g.unitAt({ zone: 'bench', idx: i })) ?? 0 });
       const best = [...g.units].sort((a, b) => b.star * 10 + UNIT_LIST.find(u => u.id === b.defId)!.cost - (a.star * 10 + UNIT_LIST.find(u => u.id === a.defId)!.cost));
@@ -216,12 +282,17 @@ assert.deepEqual(countTraits(['aldric', 'caldus']), { human: 2, fighter: 1, pala
       }
       // hand every loose item to the first fielded hero that can take it
       for (let i = g.stash.length - 1; i >= 0; i--) for (const u of g.boardUnits) if (g.equip(i, u.uid)) break;
-      const sim = new CombatSim(g.startCombat()!, seed * 1000 + g.round);
-      g.resolveCombat(sim.runToEnd(), sim.units);
+      const round = L.round;
+      const sim = new CombatSim(L.startCombat()!, seed * 1000 + round);
+      const report = L.resolveRound({ winner: sim.runToEnd(), finalUnits: sim.units })!;
+      assert.equal(report.round, round);
+      if (round === 1) assert.ok(report.outcome !== 'win' || report.lootItems.length === 1, 'the first hunt drops a component');
     }
-    assert.equal(g.phase, 'over');
-    if (g.victory) wins++; rounds.push(g.round);
+    assert.ok(L.over, 'campaign ends');
+    assert.deepEqual(L.seats.map(s => s.place).sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8]);
+    places.push(L.you.place);
   }
-  console.log(`naive bot: ${wins}/40 wins, campaign length ${Math.min(...rounds)}-${Math.max(...rounds)} rounds`);
+  const avg = places.reduce((a, b) => a + b, 0) / places.length;
+  console.log(`naive bot vs 7 rivals on ${name}: average place ${avg.toFixed(1)} of 8, ${places.filter(p => p === 1).length}/40 wins, ${places.filter(p => p <= 4).length}/40 top four`);
 }
 console.log('all tests passed');

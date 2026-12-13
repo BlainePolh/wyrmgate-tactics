@@ -1,4 +1,5 @@
 import type { UnitDef } from './types';
+import { MONSTER_LIST } from './monsters';
 
 // Stat templates keep the roster easy to extend: spread one, then override.
 const melee = { hp: 560, ad: 50, as: 0.65, armor: 30, mr: 20, range: 1, maxMana: 70, startMana: 0 };
@@ -232,10 +233,12 @@ export const UNIT_LIST: UnitDef[] = [
       ] } },
 ];
 
-export const UNITS: Record<string, UnitDef> = Object.fromEntries(UNIT_LIST.map(u => [u.id, u]));
+/** Lookup for everything that can stand on the board: heroes and monsters. */
+export const UNITS: Record<string, UnitDef> = Object.fromEntries([...UNIT_LIST, ...MONSTER_LIST].map(u => [u.id, u]));
 
 /** All bonds a hero counts toward. */
 export function unitTraits(def: UnitDef): string[] {
+  if (def.monster) return [];
   return def.extra ? [def.race, def.class, def.extra] : [def.race, def.class];
 }
 

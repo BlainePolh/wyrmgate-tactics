@@ -1,24 +1,19 @@
 /**
- * Player-side game rules: gold, interest, XP, shop, bench/board, star-ups, round flow.
- * Pure logic with no rendering, so step 3 can run one GameState per AI opponent.
+ * One player's side of the game: gold, interest, XP, tavern, bench/board, star-ups, items.
+ * Pure logic with no rendering. The Lobby runs one GameState per seat (you and each rival)
+ * over a shared hero pool, and owns the round flow.
  */
 import { CONFIG, streakBonus } from '../data/config';
 import { UNIT_LIST, UNITS } from '../data/units';
-import { COMPONENTS, addItem } from '../data/items';
-import type { CombatUnit, CombatUnitInit, Team } from '../sim/combat';
+import { addItem } from '../data/items';
 import { COLS, PLAYER_ROW_MIN, ROWS } from '../sim/hex';
 import { RNG } from '../sim/rng';
-import { generateEnemyBoard, type EnemyUnit } from './opponent';
 
 export type Loc = { zone: 'bench'; idx: number } | { zone: 'board'; col: number; row: number };
 export interface OwnedUnit { uid: number; defId: string; star: number; loc: Loc; items: string[] }
 export type Phase = 'planning' | 'combat' | 'over';
 
-export interface RoundResult {
-  outcome: 'win' | 'loss' | 'draw';
-  damageToPlayer: number; damageToRival: number;
-  income: { base: number; interest: number; streak: number; win: number; total: number };
-}
+export interface Income { base: number; interest: number; streak: number; win: number; total: number }
 
 export function sameLoc(a: Loc, b: Loc): boolean {
   if (a.zone === 'bench' && b.zone === 'bench') return a.idx === b.idx;
@@ -37,8 +32,6 @@ export class GameState {
   level = CONFIG.startLevel;
   xp = 0;
   hp = CONFIG.startHp;
-  rivalHp = CONFIG.startHp;
-  round = 1;
   phase: Phase = 'planning';
   winStreak = 0;
   lossStreak = 0;
@@ -46,23 +39,19 @@ export class GameState {
   shop: (string | null)[] = [];
   shopLocked = false;
   pool: Record<string, number> = {};
-  enemyBoard: EnemyUnit[] = [];
-  lastResult: RoundResult | null = null;
-  victory: boolean | null = null;
   /** Names of heroes that starred up since the UI last looked (for feedback). */
   starUps: { defId: string; star: number }[] = [];
   /** Loose items not yet given to a hero. */
   stash: string[] = [];
-  /** Components on offer from the quartermaster's cache; the player takes one before battle. */
-  cache: string[] | null = null;
   readonly rng: RNG;
   private nextUid = 1;
 
-  constructor(seed = Date.now()) {
+  /** Pass the lobby's shared pool so every player draws heroes from the same supply. */
+  constructor(seed = Date.now(), pool?: Record<string, number>) {
     this.rng = new RNG(seed);
-    for (const u of UNIT_LIST) this.pool[u.id] = CONFIG.poolSize[u.cost];
+    if (pool) this.pool = pool;
+    else for (const u of UNIT_LIST) this.pool[u.id] = CONFIG.poolSize[u.cost];
     this.rollShop();
-    this.maybeOfferCache();
   }
 
   // ---------- queries ----------
@@ -107,7 +96,7 @@ export class GameState {
     return true;
   }
 
-  private addXp(n: number): void {
+  addXp(n: number): void {
     if (this.level >= CONFIG.maxLevel) return;
     this.xp += n;
     while (this.level < CONFIG.maxLevel && this.xp >= CONFIG.xpToLevel[this.level]) {
@@ -149,20 +138,6 @@ export class GameState {
   }
 
   // ---------- items ----------
-  private maybeOfferCache(): void {
-    const r = this.round - CONFIG.cacheFirstRound;
-    if (r < 0 || r % CONFIG.cacheEvery !== 0) return;
-    this.cache = this.rng.shuffle(COMPONENTS.map(c => c.id)).slice(0, CONFIG.cacheChoices);
-  }
-
-  /** Take one component from the cache on offer. */
-  pickCache(i: number): boolean {
-    if (!this.cache || i < 0 || i >= this.cache.length) return false;
-    this.stash.push(this.cache[i]);
-    this.cache = null;
-    return true;
-  }
-
   /** Why a stash item cannot go on a hero right now, or null if it can. */
   equipBlocker(stashIdx: number, uid: number): string | null {
     const unit = this.units.find(u => u.uid === uid);
@@ -231,55 +206,45 @@ export class GameState {
     return true;
   }
 
-  // ---------- round flow ----------
-  startCombat(): CombatUnitInit[] | null {
-    if (this.phase !== 'planning' || this.cache) return null;
-    this.phase = 'combat';
-    this.enemyBoard = generateEnemyBoard(this.round, this.rng);
-    const inits: CombatUnitInit[] = [];
-    for (const u of this.boardUnits) {
-      if (u.loc.zone === 'board') inits.push({ defId: u.defId, star: u.star, team: 0, col: u.loc.col, row: u.loc.row, items: u.items });
+  // ---------- round flow (driven by the Lobby) ----------
+  /** A free hero, e.g. from the Wyrmgate. With no bench room it is paid out in gold and its items go to the stash. */
+  grantUnit(defId: string, items: string[] = []): void {
+    this.pool[defId]--;
+    const idx = this.freeBenchIdx();
+    const unit: OwnedUnit = { uid: this.nextUid++, defId, star: 1, loc: { zone: 'bench', idx }, items: [...items] };
+    this.units.push(unit);
+    this.combine();
+    if (idx < 0 && this.units.includes(unit)) {
+      this.units = this.units.filter(u => u !== unit);
+      this.pool[defId]++;
+      this.gold += UNITS[defId].cost;
+      this.stash.push(...items);
     }
-    for (const e of this.enemyBoard) inits.push({ defId: e.defId, star: e.star, team: 1, col: e.col, row: e.row, items: e.items });
-    return inits;
   }
 
-  private static lossDamage(round: number, survivors: CombatUnit[]): number {
-    const stars = survivors.reduce((s, u) => s + (u.star === 3 ? 4 : u.star), 0);
-    return 1 + Math.floor(round / 3) + stars;
-  }
-
-  resolveCombat(winner: Team | 'draw', finalUnits: CombatUnit[]): RoundResult {
-    const alive = (t: Team) => finalUnits.filter(u => u.alive && u.team === t);
-    const outcome = winner === 0 ? 'win' : winner === 1 ? 'loss' : 'draw';
-    const damageToPlayer = outcome === 'win' ? 0 : GameState.lossDamage(this.round, alive(1));
-    const damageToRival = outcome === 'loss' ? 0 : GameState.lossDamage(this.round, alive(0));
-    this.hp = Math.max(0, this.hp - damageToPlayer);
-    this.rivalHp = Math.max(0, this.rivalHp - damageToRival);
+  /** Record a battle result, pay income and XP, and refresh the tavern for the next round. */
+  endRound(outcome: 'win' | 'loss' | 'draw'): Income {
     if (outcome === 'win') { this.winStreak++; this.lossStreak = 0; }
     else if (outcome === 'loss') { this.lossStreak++; this.winStreak = 0; }
     else { this.winStreak = 0; this.lossStreak = 0; }
-
-    const income = {
+    const income: Income = {
       base: CONFIG.baseIncome, interest: this.interest,
       streak: streakBonus(Math.max(this.winStreak, this.lossStreak)),
       win: outcome === 'win' ? CONFIG.winBonus : 0, total: 0,
     };
     income.total = income.base + income.interest + income.streak + income.win;
-    this.lastResult = { outcome, damageToPlayer, damageToRival, income };
-
-    if (this.hp <= 0 || this.rivalHp <= 0) {
-      this.phase = 'over';
-      this.victory = this.hp > 0;
-      return this.lastResult;
-    }
     this.gold += income.total;
-    this.round++;
     this.addXp(CONFIG.xpPerRound);
     if (!this.shopLocked) this.rollShop();
     this.phase = 'planning';
     this.combine();
-    this.maybeOfferCache();
-    return this.lastResult;
+    return income;
+  }
+
+  /** Eliminated: every hero goes back to the shared pool. */
+  disband(): void {
+    for (const u of this.units) this.pool[u.defId] += Math.pow(3, u.star - 1);
+    this.units = [];
+    this.phase = 'over';
   }
 }
