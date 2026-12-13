@@ -8,6 +8,7 @@ import { Lobby, YOU, type FoeUnit, type Seat } from '../game/lobby';
 import { sellValue, type GameState, type Loc, type OwnedUnit } from '../game/state';
 import { CombatSim, TICK, type CombatEvent } from '../sim/combat';
 import { COLS, PLAYER_ROW_MIN, ROWS } from '../sim/hex';
+import { preloadSprites, sharpenSprites } from './sprites';
 import { UnitToken, classAbbr, drawItemIcon, shortName } from './UnitToken';
 import { BENCH_DX, BENCH_X0, BENCH_Y, COLOR, COST_COLOR, H, HEX, LEFT_W, RIGHT_X, STASH_X, TEXT, W, benchXY, hexXY } from './theme';
 
@@ -44,7 +45,10 @@ export class GameScene extends Phaser.Scene {
 
   constructor() { super('game'); }
 
+  preload(): void { preloadSprites(this); }
+
   create(): void {
+    sharpenSprites(this);
     this.lobby = new Lobby(Date.now(), DIFFICULTIES[difficulty]);
     this.sim = null; this.tokens = []; this.foeTokens = []; this.combatTokens = new Map();
     this.scout = null; this.menu = true; this.gateClock = 0;

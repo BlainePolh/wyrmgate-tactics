@@ -43,3 +43,11 @@ npm run build    # type-check and write dist/index.html
 - `src/data/monsters.ts` monsters and hunts. `src/game/rivals.ts` the rival cast and their decision making.
 - `src/game/` one player's rules (`state.ts`: gold, shop, bench, star-ups, items), the lobby (`lobby.ts`: pairings, hunts, the gate, damage, elimination) and the rivals.
 - `src/ui/` Phaser scene and placeholder tokens.
+
+## Art
+
+Hero and monster sprites live in `art/sprites/<unit id>.png` and are inlined into the single-file build
+(`src/ui/sprites.ts`). A unit without a sprite keeps its drawn placeholder token, so art can arrive in batches.
+`tools/art/designs.json` holds the original design brief for every hero and monster, and
+`tools/art/generate.mjs` turns those into sprites with Pixel Lab (`PIXELLAB_API_KEY` from the environment only;
+`--sample` for the six style-sample heroes, `--all` for the rest, `--dry` to print prompts without spending).
