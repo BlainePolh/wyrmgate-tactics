@@ -32,6 +32,10 @@ export const CONFIG = {
   /** Copies of each hero in the shared pool, by cost (index = cost). */
   poolSize: [0, 24, 18, 15, 10, 8] as number[],
   combatTimeout: 45,
+  /** Interim item source until PvE rounds exist: a cache of components to choose from at the start of these rounds. */
+  cacheFirstRound: 2,
+  cacheEvery: 2,
+  cacheChoices: 3,
 };
 
 export function streakBonus(streak: number): number {

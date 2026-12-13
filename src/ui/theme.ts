@@ -22,6 +22,8 @@ export const BENCH_X0 = 330;
 export const BENCH_DX = 70;
 export const LEFT_W = 210;
 export const RIGHT_X = 1010;
+/** Centre of the left column of the item stash, in the strip between the board and the tavern. */
+export const STASH_X = 912;
 
 export function hexXY(col: number, row: number): { x: number; y: number } {
   const odd = Math.floor(row) & 1;

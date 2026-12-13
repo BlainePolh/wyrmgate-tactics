@@ -1,9 +1,34 @@
 import * as Phaser from 'phaser';
 import { TRAITS } from '../data/traits';
-import type { UnitDef } from '../data/types';
+import { ITEMS } from '../data/items';
+import type { ItemDef, UnitDef } from '../data/types';
 import { COLOR, COST_COLOR } from './theme';
 
-export const CLASS_ABBR: Record<string, string> = { fighter: 'FTR', ranger: 'RNG', wizard: 'WIZ', cleric: 'CLR', rogue: 'ROG', paladin: 'PAL' };
+export function classAbbr(def: UnitDef): string {
+  return TRAITS[def.class].abbr ?? def.class.slice(0, 3).toUpperCase();
+}
+
+/** Short name for tokens and toasts: drops titles and epithets. */
+export function shortName(def: UnitDef): string {
+  return def.name.replace(/^(Ser|Sister|Lord|High Marshal) /, '').split(/[ ,]/)[0];
+}
+
+/**
+ * Placeholder art for an item: a square in its component colour; full items show
+ * both of their components' colours with a brass rim.
+ */
+export function drawItemIcon(g: Phaser.GameObjects.Graphics, x: number, y: number, size: number, item: ItemDef): void {
+  const h = size / 2, r = Math.max(2, size / 6);
+  g.fillStyle(0x000000, 0.9); g.fillRoundedRect(x - h - 1, y - h - 1, size + 2, size + 2, r);
+  if (item.kind === 'component') {
+    g.fillStyle(item.color, 1); g.fillRoundedRect(x - h, y - h, size, size, r);
+  } else {
+    const [a, b] = item.recipe!;
+    g.fillStyle(ITEMS[a].color, 1); g.fillRoundedRect(x - h, y - h, size, size, r);
+    g.fillStyle(ITEMS[b].color, 1); g.fillRoundedRect(x, y - h, h, size, { tl: 0, bl: 0, tr: r, br: r });
+    g.lineStyle(size > 20 ? 2 : 1, COLOR.brass, 1); g.strokeRoundedRect(x - h, y - h, size, size, r);
+  }
+}
 
 /**
  * Placeholder art for a hero: a disc filled with the race colour, ringed by cost
@@ -14,7 +39,7 @@ export class UnitToken extends Phaser.GameObjects.Container {
   private bars: Phaser.GameObjects.Graphics;
   private showBars: boolean;
 
-  constructor(scene: Phaser.Scene, x: number, y: number, readonly def: UnitDef, star: number, team: 0 | 1, showBars: boolean, radius = 25) {
+  constructor(scene: Phaser.Scene, x: number, y: number, readonly def: UnitDef, star: number, team: 0 | 1, showBars: boolean, items: string[] = [], radius = 25) {
     super(scene, x, y);
     this.radius = radius;
     this.showBars = showBars;
@@ -25,11 +50,11 @@ export class UnitToken extends Phaser.GameObjects.Container {
     g.fillStyle(TRAITS[def.race].color, 1); g.fillCircle(0, 0, radius - 6);
     g.fillStyle(0x000000, 0.25); g.fillCircle(0, 0, radius - 6);
     g.fillStyle(TRAITS[def.race].color, 1); g.fillCircle(0, -2, radius - 8);
-    const cls = scene.add.text(0, -3, CLASS_ABBR[def.class] ?? def.class.slice(0, 3).toUpperCase(), {
+    const cls = scene.add.text(0, -3, classAbbr(def), {
       fontFamily: 'Trebuchet MS, Verdana, sans-serif', fontSize: '13px', fontStyle: 'bold', color: '#1a1420', resolution: 2,
     }).setOrigin(0.5);
-    const first = def.name.replace(/^Ser /, '').split(' ')[0];
-    const name = scene.add.text(0, radius + 1, first, {
+    items.forEach((id, i) => drawItemIcon(g, (i - (items.length - 1) / 2) * 13, radius - 5, 10, ITEMS[id]));
+    const name = scene.add.text(0, radius + 1, shortName(def), {
       fontFamily: 'Trebuchet MS, Verdana, sans-serif', fontSize: '11px', color: '#e8dcc0', stroke: '#000000', strokeThickness: 3, resolution: 2,
     }).setOrigin(0.5, 0);
     const stars = scene.add.text(0, -radius - (showBars ? 17 : 6), '★'.repeat(star), {

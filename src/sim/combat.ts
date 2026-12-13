@@ -3,7 +3,7 @@
  * Feed it unit placements, call step(dt) on a fixed timestep, and read
  * `units` / drain `events` to draw what happened. Deterministic per seed.
  */
-import type { AbilityEffect, DamageType, TargetRule, UnitDef } from '../data/types';
+import type { AbilityEffect, DamageType, StatMods, TargetRule, UnitDef } from '../data/types';
 import { STAR_MULT, UNITS } from '../data/units';
 import { countTraits, modsForUnit } from '../data/traits';
 import { CONFIG } from '../data/config';
@@ -12,7 +12,7 @@ import { RNG } from './rng';
 
 export type Team = 0 | 1; // 0 = player (bottom), 1 = enemy (top)
 
-export interface CombatUnitInit { defId: string; star: number; team: Team; col: number; row: number }
+export interface CombatUnitInit { defId: string; star: number; team: Team; col: number; row: number; items?: string[] }
 
 export interface CombatUnit {
   uid: number; def: UnitDef; star: number; team: Team;
@@ -21,8 +21,25 @@ export interface CombatUnit {
   ad: number; as: number; armor: number; mr: number; ap: number; range: number;
   dodge: number; lifesteal: number; crit: number; regenPct: number;
   atkCd: number; stun: number; castLock: number;
-  buffs: { pct: number; t: number }[];
+  buffs: { stat: 'as' | 'ad'; pct: number; t: number }[];
   alive: boolean; targetUid: number;
+  items: string[];
+  /** Resolved bond + item modifiers; every key present. */
+  m: Required<StatMods>;
+  dots: { dps: number; t: number; tick: number; src: number; burn: boolean }[];
+  vuln: number; vulnT: number;   // curse: takes +vuln damage while vulnT > 0
+  ramp: number; atkCount: number; shredTaken: number; spellBlock: number;
+  revived: boolean; lowShieldUsed: boolean;
+}
+
+const MOD_KEYS: (keyof StatMods)[] = ['hp', 'adPct', 'asPct', 'armor', 'mr', 'ap', 'startMana', 'dodge', 'lifesteal', 'crit', 'regenPct',
+  'shieldPct', 'leap', 'manaRegen', 'revivePct', 'rampAs', 'ragePct', 'block', 'curse', 'thorns', 'burn', 'splash', 'manaOnAttack',
+  'shred', 'critDmg', 'healOnKill', 'spellCrit', 'stunResist', 'healAmp', 'storm', 'giant', 'lowHpShield', 'castShield', 'auraResist',
+  'spellBlock', 'range'];
+function fillMods(mods: StatMods): Required<StatMods> {
+  const out = {} as Required<StatMods>;
+  for (const k of MOD_KEYS) out[k] = mods[k] ?? 0;
+  return out;
 }
 
 export type CombatEvent =
@@ -33,12 +50,21 @@ export type CombatEvent =
   | { type: 'cast'; uid: number; name: string }
   | { type: 'bolt'; from: number; to: number }
   | { type: 'aoe'; col: number; row: number; radius: number; team: Team }
+  | { type: 'revive'; uid: number }
+  | { type: 'note'; uid: number; text: string }
   | { type: 'death'; uid: number };
 
 export const TICK = 0.05;
 const MOVE_TIME = 0.32;
 const MANA_PER_ATTACK = 10;
 const CRIT_MULT = 1.5;
+const MAX_RAMP = 10;
+const MAX_SHRED = 42;
+const CURSE_TIME = 5;
+const BURN_TIME = 4;
+const DOT_TICK = 0.5;
+
+interface HitOpts { crit?: boolean; ability?: boolean; noProc?: boolean }
 
 export class CombatSim {
   units: CombatUnit[] = [];
@@ -50,34 +76,44 @@ export class CombatSim {
   constructor(inits: CombatUnitInit[], seed: number) {
     this.rng = new RNG(seed);
     let uid = 1;
+    const leapers: CombatUnit[] = [];
     for (const team of [0, 1] as Team[]) {
       const members = inits.filter(i => i.team === team);
       const counts = countTraits(members.map(m => m.defId));
-      const leapers: CombatUnit[] = [];
       for (const init of members) {
         const def = UNITS[init.defId];
-        const mods = modsForUnit(init.defId, counts);
+        const items = init.items ?? [];
+        const mods = fillMods(modsForUnit(init.defId, counts, items));
         const mult = STAR_MULT[init.star - 1];
         const maxHp = Math.round(def.hp * mult + (mods.hp ?? 0));
         const u: CombatUnit = {
           uid: uid++, def, star: init.star, team,
           col: init.col, row: init.row, prevCol: init.col, prevRow: init.row, moveT: 1,
-          hp: maxHp, maxHp, shield: Math.round(maxHp * (mods.shieldPct ?? 0)),
-          mana: Math.min(def.maxMana - 1, def.startMana + (mods.startMana ?? 0)), maxMana: def.maxMana,
-          ad: def.ad * mult * (1 + (mods.adPct ?? 0)),
-          as: def.as * (1 + (mods.asPct ?? 0)),
-          armor: def.armor + (mods.armor ?? 0), mr: def.mr + (mods.mr ?? 0),
-          ap: mods.ap ?? 0, range: def.range,
-          dodge: mods.dodge ?? 0, lifesteal: mods.lifesteal ?? 0, crit: mods.crit ?? 0,
-          regenPct: mods.regenPct ?? 0,
+          hp: maxHp, maxHp, shield: Math.round(maxHp * mods.shieldPct),
+          mana: Math.min(def.maxMana - 1, def.startMana + mods.startMana), maxMana: def.maxMana,
+          ad: def.ad * mult * (1 + mods.adPct),
+          as: def.as * (1 + mods.asPct),
+          armor: def.armor + mods.armor, mr: def.mr + mods.mr,
+          ap: mods.ap, range: def.range + mods.range,
+          dodge: Math.min(0.75, mods.dodge), lifesteal: mods.lifesteal, crit: Math.min(1, mods.crit),
+          regenPct: mods.regenPct,
           atkCd: 0.2 + this.rng.next() * 0.3, stun: 0, castLock: 0, buffs: [],
           alive: true, targetUid: 0,
+          items, m: mods, dots: [], vuln: 0, vulnT: 0, ramp: 0, atkCount: 0, shredTaken: 0,
+          spellBlock: mods.spellBlock, revived: false, lowShieldUsed: false,
         };
         this.units.push(u);
         if (mods.leap) leapers.push(u);
       }
-      for (const u of leapers) this.leap(u);
+      // Auras read starting positions, before any rogue leaps away.
+      const mine = this.units.filter(u => u.team === team);
+      for (const src of mine) {
+        if (!src.m.auraResist) continue;
+        for (const ally of mine) if (this.dist(src, ally) <= 1) { ally.armor += src.m.auraResist; ally.mr += src.m.auraResist; }
+      }
     }
+    // Leap only once both warbands are on the board, so nobody lands on an occupied hex.
+    for (const u of leapers) this.leap(u);
     this.checkWinner();
   }
 
@@ -98,6 +134,7 @@ export class CombatSim {
     for (const u of this.units) {
       if (!u.alive) continue;
       this.tickTimers(u, dt);
+      if (!u.alive) continue;
       if (u.stun > 0 || u.moveT < 1 || u.castLock > 0) continue;
 
       const target = this.acquireTarget(u);
@@ -121,13 +158,48 @@ export class CombatSim {
     if (u.atkCd > 0 && u.stun <= 0) u.atkCd = Math.max(0, u.atkCd - dt);
     if (u.moveT < 1) u.moveT = Math.min(1, u.moveT + dt / MOVE_TIME);
     if (u.regenPct > 0 && u.hp < u.maxHp) u.hp = Math.min(u.maxHp, u.hp + u.maxHp * u.regenPct / 100 * dt);
+    if (u.m.manaRegen > 0) u.mana = Math.min(u.maxMana, u.mana + u.m.manaRegen * dt);
+    if (u.vulnT > 0) { u.vulnT -= dt; if (u.vulnT <= 0) u.vuln = 0; }
     if (u.buffs.length) { for (const b of u.buffs) b.t -= dt; u.buffs = u.buffs.filter(b => b.t > 0); }
+    if (u.dots.length) {
+      for (const d of u.dots) {
+        d.t -= dt; d.tick -= dt;
+        if (d.tick > 0) continue;
+        d.tick += DOT_TICK;
+        const src = this.unit(d.src);
+        if (src) this.dealDamage(src, u, d.dps * DOT_TICK, 'magic', { noProc: true });
+        if (!u.alive) return;
+      }
+      u.dots = u.dots.filter(d => d.t > 0);
+    }
+  }
+
+  private buffTotal(u: CombatUnit, stat: 'as' | 'ad'): number {
+    let bonus = 0;
+    for (const b of u.buffs) if (b.stat === stat) bonus += b.pct;
+    return bonus / 100;
   }
 
   private attackSpeed(u: CombatUnit): number {
-    let bonus = 0;
-    for (const b of u.buffs) bonus += b.pct;
-    return u.as * (1 + bonus / 100);
+    return u.as * (1 + this.buffTotal(u, 'as') + u.ramp * u.m.rampAs / 100);
+  }
+
+  /** Current attack damage: base, timed buffs, and rage that grows with missing health. */
+  private attackDamage(u: CombatUnit): number {
+    return u.ad * (1 + this.buffTotal(u, 'ad') + u.m.ragePct * (1 - u.hp / u.maxHp));
+  }
+
+  private stunFor(t: CombatUnit, seconds: number): void {
+    if (t.alive) t.stun = Math.max(t.stun, seconds * (1 - Math.min(0.8, t.m.stunResist)));
+  }
+
+  private addDot(src: CombatUnit, tgt: CombatUnit, dps: number, duration: number, burn: boolean): void {
+    if (!tgt.alive) return;
+    if (burn) { // burns refresh instead of stacking
+      const cur = tgt.dots.find(d => d.burn);
+      if (cur) { cur.t = duration; cur.dps = Math.max(cur.dps, dps); cur.src = src.uid; return; }
+    }
+    tgt.dots.push({ dps, t: duration, tick: DOT_TICK, src: src.uid, burn });
   }
 
   private acquireTarget(u: CombatUnit): CombatUnit | null {
@@ -198,23 +270,71 @@ export class CombatSim {
     u.atkCd = 1 / this.attackSpeed(u);
     const dodged = this.rng.next() < target.dodge;
     this.events.push({ type: 'attack', from: u.uid, to: target.uid, ranged: u.range > 1, dodged });
-    u.mana = Math.min(u.maxMana, u.mana + MANA_PER_ATTACK);
+    u.mana = Math.min(u.maxMana, u.mana + MANA_PER_ATTACK + u.m.manaOnAttack);
+    u.atkCount++;
+    if (u.m.rampAs > 0 && u.ramp < MAX_RAMP) u.ramp++;
+    if (u.m.storm > 0 && u.atkCount % 3 === 0) {
+      const foes = this.rng.shuffle(this.living(u.team === 0 ? 1 : 0)).slice(0, 3);
+      for (const f of foes) {
+        this.events.push({ type: 'bolt', from: u.uid, to: f.uid });
+        this.dealDamage(u, f, u.m.storm * (1 + u.ap / 100), 'magic', { noProc: true });
+      }
+    }
     if (dodged) return;
     const crit = this.rng.next() < u.crit;
-    this.dealDamage(u, target, u.ad * (crit ? CRIT_MULT : 1), 'physical', crit);
+    const raw = this.attackDamage(u) * (crit ? CRIT_MULT + u.m.critDmg : 1);
+    if (u.m.shred > 0 && target.shredTaken < MAX_SHRED) {
+      const cut = Math.min(u.m.shred, MAX_SHRED - target.shredTaken, Math.max(0, target.armor));
+      target.armor -= cut; target.shredTaken += u.m.shred;
+    }
+    if (u.m.splash > 0) {
+      for (const e of this.living(target.team)) {
+        if (e !== target && this.dist(e, target) <= 1) this.dealDamage(u, e, raw * u.m.splash, 'physical', { noProc: true });
+      }
+    }
+    this.dealDamage(u, target, raw, 'physical', { crit });
+    if (target.m.thorns > 0 && u.alive) this.dealDamage(target, u, raw * target.m.thorns, 'magic', { noProc: true });
   }
 
-  private dealDamage(src: CombatUnit, tgt: CombatUnit, raw: number, dmgType: DamageType, crit = false): void {
+  private dealDamage(src: CombatUnit, tgt: CombatUnit, raw: number, dmgType: DamageType, opts: HitOpts = {}): void {
     if (!tgt.alive) return;
+    if (opts.ability && tgt.spellBlock > 0 && src.team !== tgt.team) {
+      tgt.spellBlock--;
+      this.events.push({ type: 'note', uid: tgt.uid, text: 'warded' });
+      return;
+    }
+    if (tgt.vulnT > 0) raw *= 1 + tgt.vuln;
+    if (src.m.giant > 0 && tgt.maxHp > src.maxHp) raw *= 1 + src.m.giant;
     const resist = Math.max(0, dmgType === 'physical' ? tgt.armor : tgt.mr);
     let dmg = raw * 100 / (100 + resist);
+    // Flat block never removes more than 60% of a hit; damage-over-time ticks ignore it.
+    if (tgt.m.block > 0 && !opts.noProc) dmg = Math.max(dmg * 0.4, dmg - tgt.m.block);
     const total = Math.round(dmg);
     if (tgt.shield > 0) { const absorbed = Math.min(tgt.shield, dmg); tgt.shield -= absorbed; dmg -= absorbed; }
     tgt.hp -= dmg;
     tgt.mana = Math.min(tgt.maxMana, tgt.mana + Math.min(12, total * 0.04)); // mana from being hit
-    this.events.push({ type: 'damage', uid: tgt.uid, amount: total, dmgType, crit });
+    this.events.push({ type: 'damage', uid: tgt.uid, amount: total, dmgType, crit: !!opts.crit });
     if (src.lifesteal > 0 && src.alive) this.heal(src, total * src.lifesteal, false);
-    if (tgt.hp <= 0) { tgt.hp = 0; tgt.alive = false; this.events.push({ type: 'death', uid: tgt.uid }); }
+    if (!opts.noProc) {
+      if (src.m.burn > 0) this.addDot(src, tgt, tgt.maxHp * src.m.burn, BURN_TIME, true);
+      if (opts.ability && src.m.curse > 0) { tgt.vuln = Math.max(tgt.vuln, src.m.curse); tgt.vulnT = CURSE_TIME; }
+    }
+    if (tgt.hp > 0 && tgt.m.lowHpShield > 0 && !tgt.lowShieldUsed && tgt.hp < tgt.maxHp * 0.4) {
+      tgt.lowShieldUsed = true;
+      const amt = Math.round(tgt.maxHp * tgt.m.lowHpShield);
+      tgt.shield += amt; this.events.push({ type: 'shield', uid: tgt.uid, amount: amt });
+    }
+    if (tgt.hp <= 0) {
+      if (tgt.m.revivePct > 0 && !tgt.revived) {
+        tgt.revived = true;
+        tgt.hp = Math.round(tgt.maxHp * Math.min(1, tgt.m.revivePct));
+        tgt.dots = []; tgt.stun = 0; tgt.vulnT = 0; tgt.vuln = 0;
+        this.events.push({ type: 'revive', uid: tgt.uid });
+      } else {
+        tgt.hp = 0; tgt.alive = false; this.events.push({ type: 'death', uid: tgt.uid });
+        if (src.m.healOnKill > 0 && src.alive) this.heal(src, src.maxHp * src.m.healOnKill);
+      }
+    }
   }
 
   private heal(u: CombatUnit, amount: number, announce = true): void {
@@ -228,23 +348,37 @@ export class CombatSim {
   private cast(u: CombatUnit, target: CombatUnit): void {
     u.mana = 0; u.castLock = 0.4;
     this.events.push({ type: 'cast', uid: u.uid, name: u.def.ability.name });
+    const power = 1 + u.ap / 100;
+    const support = power * (1 + u.m.healAmp);
+    if (u.m.castShield > 0) {
+      const amt = Math.round(u.m.castShield * support);
+      u.shield += amt; this.events.push({ type: 'shield', uid: u.uid, amount: amt });
+    }
     for (const e of u.def.ability.effects) {
       const targets = this.resolveTargets(u, target, e);
-      const power = 1 + u.ap / 100;
+      const v = e.type === 'buff' ? e.pct[u.star - 1] : e.amount[u.star - 1];
       for (const t of targets) {
         switch (e.type) {
-          case 'damage':
+          case 'damage': {
             if (t !== u && e.target !== 'aroundSelf' && e.target !== 'aroundTarget') this.events.push({ type: 'bolt', from: u.uid, to: t.uid });
-            this.dealDamage(u, t, e.amount[u.star - 1] * power, e.dmgType ?? 'magic');
-            if (e.stun && t.alive) t.stun = Math.max(t.stun, e.stun);
+            const crit = u.m.spellCrit > 0 && this.rng.next() < u.crit;
+            const blocked = t.spellBlock > 0;
+            this.dealDamage(u, t, v * power * (crit ? CRIT_MULT + u.m.critDmg : 1), e.dmgType ?? 'magic', { ability: true, crit });
+            if (e.stun && !blocked) this.stunFor(t, e.stun);
             break;
-          case 'heal': this.heal(t, e.amount[u.star - 1] * power); break;
+          }
+          case 'dot':
+            if (t.spellBlock > 0) { t.spellBlock--; this.events.push({ type: 'note', uid: t.uid, text: 'warded' }); break; }
+            this.addDot(u, t, v * power / e.duration, e.duration, false);
+            if (u.m.curse > 0) { t.vuln = Math.max(t.vuln, u.m.curse); t.vulnT = CURSE_TIME; }
+            break;
+          case 'heal': this.heal(t, v * support); break;
           case 'shield': {
-            const amt = Math.round(e.amount[u.star - 1] * power);
+            const amt = Math.round(v * support);
             t.shield += amt; this.events.push({ type: 'shield', uid: t.uid, amount: amt });
             break;
           }
-          case 'buff': t.buffs.push({ pct: e.pct[u.star - 1], t: e.duration }); break;
+          case 'buff': t.buffs.push({ stat: e.stat, pct: v, t: e.duration }); break;
         }
       }
     }
@@ -254,12 +388,14 @@ export class CombatSim {
     const enemies = this.living(u.team === 0 ? 1 : 0);
     const allies = this.living(u.team);
     const rule: TargetRule = e.target;
-    const radius = e.type === 'damage' ? e.radius ?? 1 : 1;
+    const radius = 'radius' in e ? e.radius ?? 1 : 1;
+    const count = 'count' in e ? e.count ?? 1 : 1;
     switch (rule) {
       case 'current': return target.alive ? [target] : [];
       case 'farthest': return enemies.length ? [enemies.reduce((a, b) => this.dist(u, b) > this.dist(u, a) ? b : a)] : [];
       case 'lowestHpEnemy': return enemies.length ? [enemies.reduce((a, b) => b.hp < a.hp ? b : a)] : [];
-      case 'randomEnemies': return this.rng.shuffle([...enemies]).slice(0, e.type === 'damage' ? e.count ?? 1 : 1);
+      case 'highestHpEnemy': return enemies.length ? [enemies.reduce((a, b) => b.hp > a.hp ? b : a)] : [];
+      case 'randomEnemies': return this.rng.shuffle([...enemies]).slice(0, count);
       case 'allEnemies':
         this.events.push({ type: 'aoe', col: 3, row: u.team === 0 ? 1.5 : 5.5, radius: 4, team: u.team });
         return enemies;
@@ -272,6 +408,7 @@ export class CombatSim {
         return enemies.filter(en => this.dist(en, u) <= radius);
       case 'self': return [u];
       case 'lowestHpAlly': return [allies.reduce((a, b) => b.hp / b.maxHp < a.hp / a.maxHp ? b : a)];
+      case 'alliesAround': return allies.filter(a => this.dist(a, u) <= 1);
       case 'allAllies': return allies;
     }
   }
