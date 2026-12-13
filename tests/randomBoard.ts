@@ -1,18 +1,12 @@
-/**
- * Step-1 opponent: a single rival whose warband is generated fresh each round and
- * grows with the round number. Later steps replace this with real AI players that
- * run their own GameState; the combat sim only needs a list of placed units.
- */
-import { CONFIG } from '../data/config';
-import { TRAIT_LIST } from '../data/traits';
-import { UNIT_LIST, unitTraits } from '../data/units';
-import { FULL_ITEMS, MAX_ITEMS } from '../data/items';
-import { COLS } from '../sim/hex';
-import type { RNG } from '../sim/rng';
+/** Test helper: a random warband that grows with the round number, for stress-testing the combat sim. */
+import { CONFIG } from '../src/data/config';
+import { TRAIT_LIST } from '../src/data/traits';
+import { UNIT_LIST, unitTraits } from '../src/data/units';
+import { FULL_ITEMS, MAX_ITEMS } from '../src/data/items';
+import { COLS } from '../src/sim/hex';
+import type { RNG } from '../src/sim/rng';
 
 export interface EnemyUnit { defId: string; star: number; col: number; row: number; items: string[] } // rows 0-3, row 3 is the front line
-
-export const RIVAL_NAME = 'The Gloam Regent';
 
 export function generateEnemyBoard(round: number, rng: RNG): EnemyUnit[] {
   const count = Math.min(9, 2 + Math.floor(round / 3));

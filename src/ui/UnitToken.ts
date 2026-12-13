@@ -5,11 +5,12 @@ import type { ItemDef, UnitDef } from '../data/types';
 import { COLOR, COST_COLOR } from './theme';
 
 export function classAbbr(def: UnitDef): string {
-  return TRAITS[def.class].abbr ?? def.class.slice(0, 3).toUpperCase();
+  return def.monster?.abbr ?? TRAITS[def.class].abbr ?? def.class.slice(0, 3).toUpperCase();
 }
 
 /** Short name for tokens and toasts: drops titles and epithets. */
 export function shortName(def: UnitDef): string {
+  if (def.monster) return def.name.replace(/^The /, '').split(' ').pop()!;
   return def.name.replace(/^(Ser|Sister|Lord|High Marshal) /, '').split(/[ ,]/)[0];
 }
 
@@ -39,7 +40,7 @@ export class UnitToken extends Phaser.GameObjects.Container {
   private bars: Phaser.GameObjects.Graphics;
   private showBars: boolean;
 
-  constructor(scene: Phaser.Scene, x: number, y: number, readonly def: UnitDef, star: number, team: 0 | 1, showBars: boolean, items: string[] = [], radius = 25) {
+  constructor(scene: Phaser.Scene, x: number, y: number, readonly def: UnitDef, star: number, team: 0 | 1, showBars: boolean, items: string[] = [], radius = 25, showName = true) {
     super(scene, x, y);
     this.radius = radius;
     this.showBars = showBars;
@@ -47,11 +48,12 @@ export class UnitToken extends Phaser.GameObjects.Container {
     g.fillStyle(0x000000, 0.35); g.fillEllipse(0, radius * 0.75, radius * 1.7, radius * 0.6);
     g.fillStyle(team === 0 ? COLOR.player : COLOR.enemy, 1); g.fillCircle(0, 0, radius);
     g.fillStyle(COST_COLOR[def.cost], 1); g.fillCircle(0, 0, radius - 3);
-    g.fillStyle(TRAITS[def.race].color, 1); g.fillCircle(0, 0, radius - 6);
+    const fill = def.monster?.color ?? TRAITS[def.race].color;
+    g.fillStyle(fill, 1); g.fillCircle(0, 0, radius - 6);
     g.fillStyle(0x000000, 0.25); g.fillCircle(0, 0, radius - 6);
-    g.fillStyle(TRAITS[def.race].color, 1); g.fillCircle(0, -2, radius - 8);
+    g.fillStyle(fill, 1); g.fillCircle(0, -2, radius - 8);
     const cls = scene.add.text(0, -3, classAbbr(def), {
-      fontFamily: 'Trebuchet MS, Verdana, sans-serif', fontSize: '13px', fontStyle: 'bold', color: '#1a1420', resolution: 2,
+      fontFamily: 'Trebuchet MS, Verdana, sans-serif', fontSize: classAbbr(def).length > 3 ? '11px' : '13px', fontStyle: 'bold', color: '#1a1420', resolution: 2,
     }).setOrigin(0.5);
     items.forEach((id, i) => drawItemIcon(g, (i - (items.length - 1) / 2) * 13, radius - 5, 10, ITEMS[id]));
     const name = scene.add.text(0, radius + 1, shortName(def), {
@@ -62,6 +64,7 @@ export class UnitToken extends Phaser.GameObjects.Container {
       color: star === 1 ? '#c9a070' : star === 2 ? '#dfe6ee' : '#ffd23f', stroke: '#000000', strokeThickness: 3, resolution: 2,
     }).setOrigin(0.5, 1);
     this.bars = scene.add.graphics();
+    name.setVisible(showName);
     this.add([g, cls, name, stars, this.bars]);
     this.setSize(radius * 2, radius * 2);
     if (showBars) this.setBars(1, 0, 0, team);

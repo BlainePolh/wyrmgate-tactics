@@ -100,6 +100,8 @@ export interface UnitDef {
   maxMana: number;
   startMana: number;
   ability: AbilityDef;
+  /** Set on monsters from the Wilds: they have no bonds and never appear in the tavern. */
+  monster?: { color: number; abbr: string };
 }
 
 export interface ItemDef {

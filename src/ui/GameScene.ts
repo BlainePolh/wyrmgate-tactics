@@ -1,11 +1,11 @@
 import * as Phaser from 'phaser';
-import { CONFIG } from '../data/config';
+import { CONFIG, DIFFICULTIES, gateOpens, nextRound, roundKind } from '../data/config';
 import { TRAITS, activeTierIndex, countTraits } from '../data/traits';
 import { COMPONENTS, ITEMS, combineItems } from '../data/items';
 import type { ItemDef, TraitDef, UnitDef } from '../data/types';
 import { STAR_MULT, UNITS, unitTraits } from '../data/units';
-import { RIVAL_NAME } from '../game/opponent';
-import { GameState, sellValue, type Loc, type OwnedUnit } from '../game/state';
+import { Lobby, YOU, type FoeUnit, type Seat } from '../game/lobby';
+import { sellValue, type GameState, type Loc, type OwnedUnit } from '../game/state';
 import { CombatSim, TICK, type CombatEvent } from '../sim/combat';
 import { COLS, PLAYER_ROW_MIN, ROWS } from '../sim/hex';
 import { UnitToken, classAbbr, drawItemIcon, shortName } from './UnitToken';
@@ -14,9 +14,14 @@ import { BENCH_DX, BENCH_X0, BENCH_Y, COLOR, COST_COLOR, H, HEX, LEFT_W, RIGHT_X
 const FONT = 'Trebuchet MS, Verdana, sans-serif';
 const SERIF = 'Georgia, "Times New Roman", serif';
 type DropTarget = Loc | 'sell' | null;
+/** Remembered between campaigns. */
+let difficulty = 1;
+const ordinal = (n: number) => `${n}${['th', 'st', 'nd', 'rd'][n % 10 < 4 && (n < 11 || n > 13) ? n % 10 : 0]}`;
 
 export class GameScene extends Phaser.Scene {
-  state!: GameState;
+  lobby!: Lobby;
+  /** Your own side of the game (seat 0 of the lobby). */
+  get state(): GameState { return this.lobby.me; }
   sim: CombatSim | null = null;
   private ui!: Phaser.GameObjects.Container;
   private tokens: UnitToken[] = [];
@@ -31,12 +36,18 @@ export class GameScene extends Phaser.Scene {
   private acc = 0;
   private speed = 1;
   private ending = false;
+  /** Seat whose warband is shown across the board during planning; null shows your next foe. */
+  private scout: number | null = null;
+  private foeTokens: UnitToken[] = [];
+  private menu = true;
+  private gateClock = 0;
 
   constructor() { super('game'); }
 
   create(): void {
-    this.state = new GameState();
-    this.sim = null; this.tokens = []; this.combatTokens = new Map();
+    this.lobby = new Lobby(Date.now(), DIFFICULTIES[difficulty]);
+    this.sim = null; this.tokens = []; this.foeTokens = []; this.combatTokens = new Map();
+    this.scout = null; this.menu = true; this.gateClock = 0;
     this.dirty = true; this.dragging = false; this.hoverUid = null; this.acc = 0; this.ending = false; this.speed = 1;
     this.drawStatic();
     this.dropHint = this.add.graphics().setDepth(4);
@@ -140,7 +151,7 @@ export class GameScene extends Phaser.Scene {
   }
   private hideTip(): void { this.tip.setVisible(false); }
 
-  private unitTip(def: UnitDef, star: number, items: string[] = []): [string, string] {
+  private unitTip(def: UnitDef, star: number, items: string[] = [], note = ''): [string, string] {
     const m = STAR_MULT[star - 1];
     const ab = def.ability;
     const desc = ab.desc.replace(/\{(\d)\}/g, (_, i) => {
@@ -151,10 +162,10 @@ export class GameScene extends Phaser.Scene {
     const gear = items.length ? '\n\n' + items.map(id => `◆ ${ITEMS[id].name}: ${ITEMS[id].stats}${ITEMS[id].text ? '. ' + ITEMS[id].text : ''}`).join('\n') : '';
     return [
       `${def.name}  ${'★'.repeat(star)}`,
-      `${unitTraits(def).map(t => TRAITS[t].name).join(' · ')} · Cost ${def.cost}\n` +
+      (def.monster ? 'Monster of the Wilds\n' : `${unitTraits(def).map(t => TRAITS[t].name).join(' · ')} · Cost ${def.cost}\n`) +
       `Health ${Math.round(def.hp * m)}   Attack ${Math.round(def.ad * m)}   Speed ${def.as.toFixed(2)}\n` +
       `Armor ${def.armor}   Resist ${def.mr}   Range ${def.range}   Mana ${def.startMana}/${def.maxMana}\n\n` +
-      `${ab.name}: ${desc}${gear}`,
+      `${ab.name}: ${desc}${gear}${note}`,
     ];
   }
 
@@ -188,12 +199,15 @@ export class GameScene extends Phaser.Scene {
     this.ui.removeAll(true);
     this.modal.removeAll(true);
     for (const t of this.tokens) t.destroy();
-    this.tokens = [];
+    for (const t of this.foeTokens) t.destroy();
+    this.tokens = []; this.foeTokens = [];
     this.tokenUids.clear();
     this.hideTip();
     this.hoverUid = null;
 
+    if (this.scout !== null && (s.phase !== 'planning' || !this.lobby.seats[this.scout].alive)) this.scout = null;
     this.drawTopBar();
+    this.drawFoe();
     this.drawBonds();
     this.drawTavern();
     this.drawStash();
@@ -210,31 +224,118 @@ export class GameScene extends Phaser.Scene {
     for (const su of s.starUps.splice(0)) {
       this.toast(`${shortName(UNITS[su.defId])} reached ${'★'.repeat(su.star)}`, '#ffd23f');
     }
-    if (s.cache && s.phase === 'planning') this.drawCache(s.cache);
+    if (this.menu) this.drawMenu();
+    else if (this.lobby.draft && s.phase === 'planning') this.drawGate();
     if (s.phase === 'over') this.drawGameOver();
   }
 
   private drawTopBar(): void {
-    const s = this.state;
-    const phase = s.phase === 'planning' ? 'Planning' : s.phase === 'combat' ? 'Battle' : 'Campaign over';
-    this.label(226, 10, `Round ${s.round}`, 22, TEXT.brass, { fontFamily: SERIF, fontStyle: 'bold' });
-    this.label(226, 38, phase, 13, TEXT.dim);
-    const r = s.lastResult;
-    if (r && s.phase === 'planning') {
+    const L = this.lobby, s = this.state;
+    this.label(222, 8, `Round ${L.over ? L.report?.round ?? L.round : L.round}`, 22, TEXT.brass, { fontFamily: SERIF, fontStyle: 'bold' });
+    const kind = s.phase === 'over' ? 'Campaign over' : L.draft ? 'The Wyrmgate opens' : L.kind === 'hunt' ? 'Monster hunt' : 'Rival battle';
+    this.label(222, 36, kind, 12, TEXT.dim);
+    const r = L.report;
+    if (r && r.income && s.phase === 'planning') {
       const word = r.outcome === 'win' ? 'Won' : r.outcome === 'loss' ? 'Lost' : 'Drew';
       const inc = r.income;
-      const parts = [`${inc.base} base`, inc.interest ? `${inc.interest} interest` : '', inc.streak ? `${inc.streak} streak` : '', inc.win ? `${inc.win} win` : ''].filter(Boolean).join(', ');
-      this.label(330, 38, `${word} last round · +${inc.total} gold (${parts})`, 13, r.outcome === 'win' ? TEXT.good : r.outcome === 'loss' ? TEXT.bad : TEXT.dim);
+      const color = r.outcome === 'win' ? TEXT.good : r.outcome === 'loss' ? TEXT.bad : TEXT.dim;
+      this.label(222, 53, `${word} · +${inc.total + r.lootGold} gold`, 12, color, { fontStyle: 'bold' });
+      const parts = [`${inc.base} base`, inc.interest ? `${inc.interest} interest` : '', inc.streak ? `${inc.streak} streak` : '', inc.win ? `${inc.win} win` : '', r.lootGold ? `${r.lootGold} loot` : ''].filter(Boolean).join(', ');
+      const hurt = r.taken ? `You lost ${r.taken} health.` : r.foe.kind === 'rival' && r.dealt ? `They lost ${r.dealt} health.` : '';
+      const loot = r.lootItems.length ? `\nLoot: ${r.lootItems.map(id => ITEMS[id].name).join(', ')}` : '';
+      this.hoverZone(218, 50, 128, 20, `Round ${r.round}: ${word.toLowerCase()} against ${r.foe.name}`, `${hurt}\nGold: +${inc.total + r.lootGold} (${parts})${loot}`.trim(), color);
     }
-    const bar = (x: number, name: string, hp: number, color: number) => {
-      const g = this.add.graphics();
-      g.fillStyle(0x000000, 0.6); g.fillRoundedRect(x, 12, 190, 16, 4);
-      g.fillStyle(color, 1); g.fillRoundedRect(x + 2, 14, Math.max(0, 186 * hp / CONFIG.startHp), 12, 3);
-      this.ui.add(g);
-      this.label(x + 95, 20, `${name}  ${hp}`, 12, '#ffffff', { fontStyle: 'bold', stroke: '#000000', strokeThickness: 3 }).setOrigin(0.5);
+    // The roll of banners: every warband in the campaign, strongest first. Click one to scout it.
+    const bw = 78;
+    L.standings.forEach((seat, i) => this.drawBanner(seat, 352 + i * (bw + 3), 6, bw));
+  }
+
+  private drawBanner(seat: Seat, x: number, y: number, w: number): void {
+    const L = this.lobby, st = seat.state;
+    const me = seat.id === YOU;
+    const foe = L.foe;
+    const next = !!foe && foe.kind !== 'hunt' && foe.seatId === seat.id && this.state.phase !== 'over';
+    const scouted = this.scout === seat.id;
+    const a = seat.alive ? 1 : 0.4;
+    const g = this.add.graphics().setAlpha(a);
+    const draw = (hover: boolean) => {
+      g.clear();
+      g.fillStyle(scouted ? 0x34425e : hover ? 0x242d40 : 0x161c29, 1); g.fillRoundedRect(x, y, w, 56, 6);
+      g.lineStyle(2, me ? COLOR.player : next ? COLOR.enemy : scouted ? COLOR.parchment : COLOR.panelEdge, 1); g.strokeRoundedRect(x, y, w, 56, 6);
+      g.fillStyle(0x000000, 0.5); g.fillCircle(x + 17, y + 19, 13);
+      g.fillStyle(seat.color, 1); g.fillCircle(x + 17, y + 19, 11);
+      g.fillStyle(0x000000, 0.6); g.fillRect(x + 5, y + 48, w - 10, 4);
+      g.fillStyle(me ? COLOR.player : seat.color, 1); g.fillRect(x + 5, y + 48, (w - 10) * Math.max(0, st.hp) / CONFIG.startHp, 4);
     };
-    bar(590, 'You', s.hp, COLOR.player);
-    bar(800, RIVAL_NAME, s.rivalHp, COLOR.enemy);
+    draw(false);
+    this.ui.add(g);
+    this.label(x + 17, y + 19, seat.sigil, seat.sigil.length > 2 ? 8 : 10, '#141018', { fontStyle: 'bold' }).setOrigin(0.5).setAlpha(a);
+    this.label(x + 33, y + 6, seat.alive ? `${st.hp}` : ordinal(seat.place), seat.alive ? 18 : 15, seat.alive ? '#ffffff' : TEXT.dim, { fontStyle: 'bold' }).setAlpha(a);
+    this.label(x + 5, y + 32, seat.short, 10, me ? '#7fe3d8' : next ? '#ff9c85' : TEXT.parchment).setAlpha(a);
+    const last = seat.last;
+    if (seat.alive && last && last.round === L.round - 1) {
+      this.label(x + w - 5, y + 5, last.taken ? `-${last.taken}` : last.outcome === 'win' ? '▲' : '', 11, last.taken ? TEXT.bad : TEXT.good, { fontStyle: 'bold' }).setOrigin(1, 0);
+    }
+    const board = st.boardUnits.map(u => u.defId);
+    const bonds = Object.entries(countTraits(board)).map(([id, n]) => ({ t: TRAITS[id], n, idx: activeTierIndex(TRAITS[id], n) }))
+      .filter(e => e.idx >= 0).sort((p, q) => q.n - p.n).map(e => `${e.t.name} ${e.n}`).join(', ');
+    const streak = st.winStreak >= 2 ? ` · ${st.winStreak} wins running` : st.lossStreak >= 2 ? ` · ${st.lossStreak} losses running` : '';
+    const lastLine = last ? `\nRound ${last.round}: ${last.outcome === 'win' ? 'beat' : last.outcome === 'loss' ? 'lost to' : 'drew with'} ${last.foe}${last.taken ? ` (-${last.taken})` : ''}` : '';
+    const body = seat.alive
+      ? `${st.hp} health · level ${st.level}${streak}\nBonds: ${bonds || 'none awake'}${lastLine}` +
+        (me ? '' : next ? '\n\nYour next foe.' : '') + (me || this.state.phase !== 'planning' ? '' : scouted ? '\nClick to stop scouting.' : '\nClick to scout their warband.')
+      : `Fell in round ${last?.round ?? '?'}, placing ${ordinal(seat.place)}.`;
+    const zone = this.hoverZone(x, y, w, 56, me ? 'Your warband' : `${seat.name}, ${seat.title}`, body, me ? '#7fe3d8' : TEXT.brass);
+    zone.on('pointerover', () => draw(true)); zone.on('pointerout', () => draw(false));
+    if (!me && seat.alive && this.state.phase === 'planning') {
+      zone.input!.cursor = 'pointer';
+      zone.on('pointerdown', () => { this.scout = scouted ? null : seat.id; this.dirty = true; });
+    }
+  }
+
+  /** Who stands across the board: your next foe, or whoever you are scouting. Drawn as tokens on the far half while planning. */
+  private shownFoe(): { title: string; name: string; lines: string; board: FoeUnit[] } | null {
+    const L = this.lobby, s = this.state;
+    if (s.phase === 'over') return null;
+    if (this.scout !== null) {
+      const seat = L.seats[this.scout];
+      return { title: 'SCOUTING', name: seat.name, lines: `${seat.title}\nLevel ${seat.state.level} · ${seat.state.hp} health`, board: L.boardOf(seat.id) };
+    }
+    const foe = L.foe;
+    if (!foe) return null;
+    const title = s.phase === 'combat' ? 'FIGHTING' : 'NEXT FOE';
+    if (foe.kind === 'hunt') return { title, name: foe.name, lines: `${L.encounter!.blurb}\n\nEach monster you slay drops what it carries.`, board: L.huntBoard };
+    const seat = L.seats[foe.seatId];
+    const lines = foe.kind === 'echo'
+      ? `A shade of their warband. It can wound you, but beating it hurts no one.`
+      : `${seat.title}\nLevel ${seat.state.level} · ${seat.state.hp} health`;
+    return { title, name: foe.name, lines, board: L.boardOf(seat.id) };
+  }
+
+  private drawFoe(): void {
+    const f = this.shownFoe();
+    if (!f) return;
+    const s = this.state;
+    const head = this.label(222, 84, f.title, 11, this.scout !== null ? TEXT.parchment : TEXT.bad, { fontStyle: 'bold' });
+    const name = this.label(222, head.y + 15, f.name, 14, TEXT.parchment, { fontFamily: SERIF, fontStyle: 'bold', wordWrap: { width: 128 } });
+    const lines = this.label(222, name.y + name.height + 3, f.lines, 11, TEXT.dim, { wordWrap: { width: 128 }, lineSpacing: 2 });
+    if (this.scout !== null) this.button(222, lines.y + lines.height + 8, 120, 24, 'Back to next foe', true, () => { this.scout = null; this.dirty = true; }, 0x222a3c, 11);
+    if (s.phase !== 'planning') return; // in battle the sim draws the enemy
+    for (const e of f.board) {
+      const def = UNITS[e.defId];
+      const { x, y } = hexXY(e.col, e.row);
+      const token = new UnitToken(this, x, y, def, e.star, 1, false, e.lootItem ? [e.lootItem] : e.items).setDepth(9).setAlpha(0.92);
+      token.setInteractive();
+      const note = this.lootNote(e);
+      token.on('pointerover', (p: Phaser.Input.Pointer) => this.showTip(p.x, p.y, ...this.unitTip(def, e.star, e.lootItem ? [] : e.items, note)));
+      token.on('pointerout', () => this.hideTip());
+      this.foeTokens.push(token);
+    }
+  }
+
+  private lootNote(e: FoeUnit): string {
+    if (!e.loot) return '';
+    return e.lootItem ? `\n\nCarries: ${ITEMS[e.lootItem].name} (${ITEMS[e.lootItem].stats})` : 'gold' in e.loot ? `\n\nCarries: ${e.loot.gold} gold` : '';
   }
 
   private drawBonds(): void {
@@ -268,8 +369,16 @@ export class GameScene extends Phaser.Scene {
     let y = rows(s.boardUnits.map(u => u.defId), 118, fighting);
     if (y === 118) { this.label(16, 118, fighting ? 'No bonds awake.' : 'Field heroes that share a\nrace or class to wake\ntheir bonds.', 12, TEXT.dim, { lineSpacing: 2 }); y += fighting ? 22 : 56; }
     if (fighting) {
-      this.label(16, y + 10, 'RIVAL BONDS', 13, TEXT.bad, { fontStyle: 'bold' });
-      if (rows(s.enemyBoard.map(u => u.defId), y + 32, true) === y + 32) this.label(16, y + 32, 'None awake.', 12, TEXT.dim);
+      if (this.lobby.kind !== 'hunt') {
+        this.label(16, y + 10, 'RIVAL BONDS', 13, TEXT.bad, { fontStyle: 'bold' });
+        if (rows(this.lobby.foeBoard(YOU).map(u => u.defId), y + 32, true) === y + 32) this.label(16, y + 32, 'None awake.', 12, TEXT.dim);
+      }
+    } else if (this.scout !== null || (this.lobby.foe && this.lobby.foe.kind !== 'hunt')) {
+      const f = this.shownFoe();
+      if (f) {
+        this.label(16, y + 10, this.scout !== null ? 'SCOUTED BONDS' : 'FOE BONDS', 13, TEXT.bad, { fontStyle: 'bold' });
+        if (rows(f.board.map(u => u.defId), y + 32, true) === y + 32) this.label(16, y + 32, 'None awake.', 12, TEXT.dim);
+      }
     } else if (y < H - 150) {
       this.label(16, H - 132, [
         'Drag heroes from the bench', 'onto your half of the board.', '', 'Three copies of a hero merge', 'into a stronger star rank.', '',
@@ -298,11 +407,11 @@ export class GameScene extends Phaser.Scene {
       g.lineStyle(1, COLOR.panelEdge, 1); g.strokeRoundedRect(x - 24, y - 24, 48, 48, 7);
     }
     s.stash.forEach((id, i) => this.makeItemToken(i, ITEMS[id]));
-    const next = s.round < CONFIG.cacheFirstRound ? CONFIG.cacheFirstRound
-      : s.round + ((CONFIG.cacheEvery - (s.round - CONFIG.cacheFirstRound) % CONFIG.cacheEvery) % CONFIG.cacheEvery || CONFIG.cacheEvery);
+    const from = this.lobby.round + (s.phase === 'planning' ? 0 : 1);
+    const hunt = nextRound(from, r => roundKind(r) === 'hunt'), gate = nextRound(from, gateOpens);
     const y = this.stashXY(slots - 1).y + 36;
     this.label(STASH_X - 24, y, s.stash.length ? 'Drag an item\nonto a hero.' : 'Two components on\none hero forge an item.', 11, TEXT.dim, { lineSpacing: 2 });
-    this.label(STASH_X - 24, y + 36, `Next cache: round ${next}`, 11, TEXT.dim);
+    this.label(STASH_X - 24, y + 36, `Next hunt: round ${hunt}\nGate opens: round ${gate}`, 11, TEXT.dim, { lineSpacing: 2 });
   }
 
   private makeItemToken(idx: number, item: ItemDef): void {
@@ -341,46 +450,114 @@ export class GameScene extends Phaser.Scene {
     this.ui.add(c);
   }
 
-  private drawCache(cache: string[]): void {
-    const m = this.modal;
-    const shade = this.add.rectangle(W / 2, H / 2, W, H, 0x000000, 0.74).setInteractive();
-    m.add(shade);
-    const text = (x: number, y: number, str: string, size: number, color: string, style: Phaser.Types.GameObjects.Text.TextStyle = {}) => {
-      const t = this.add.text(x, y, str, { fontFamily: FONT, fontSize: `${size}px`, color, resolution: 2, ...style });
-      m.add(t); return t;
+  /** Text placed in the modal layer. */
+  private mtext(x: number, y: number, str: string, size: number, color: string, style: Phaser.Types.GameObjects.Text.TextStyle = {}): Phaser.GameObjects.Text {
+    const t = this.add.text(x, y, str, { fontFamily: FONT, fontSize: `${size}px`, color, resolution: 2, ...style });
+    this.modal.add(t);
+    return t;
+  }
+
+  /** A clickable card in the modal layer. */
+  private mcard(x: number, y: number, w: number, h: number, enabled: boolean, onClick: () => void, edge: number = COLOR.brass): Phaser.GameObjects.Zone {
+    const g = this.add.graphics();
+    const draw = (hover: boolean) => {
+      g.clear();
+      g.fillStyle(hover && enabled ? 0x2c3852 : 0x1a2130, 1); g.fillRoundedRect(x, y, w, h, 10);
+      g.lineStyle(2, hover && enabled ? COLOR.parchment : edge, 1); g.strokeRoundedRect(x, y, w, h, 10);
     };
-    text(W / 2, 96, "Quartermaster's Cache", 34, TEXT.brass, { fontFamily: SERIF, fontStyle: 'bold' }).setOrigin(0.5);
-    text(W / 2, 134, 'Choose one component to keep. Two components on the same hero forge a full item.', 14, TEXT.parchment).setOrigin(0.5);
-    const cw = 250, ch = 330, gap = 24;
-    const x0 = W / 2 - (cache.length * cw + (cache.length - 1) * gap) / 2;
-    const held = [...this.state.stash, ...this.state.units.flatMap(u => u.items)].filter(id => ITEMS[id].kind === 'component');
-    cache.forEach((id, i) => {
-      const item = ITEMS[id];
-      const x = x0 + i * (cw + gap), y = 170;
-      const g = this.add.graphics();
-      const draw = (hover: boolean) => {
-        g.clear();
-        g.fillStyle(hover ? 0x2c3852 : 0x1a2130, 1); g.fillRoundedRect(x, y, cw, ch, 10);
-        g.lineStyle(2, hover ? COLOR.parchment : COLOR.brass, 1); g.strokeRoundedRect(x, y, cw, ch, 10);
-      };
-      draw(false);
-      m.add(g);
-      this.itemIcon(x + cw / 2, y + 46, 52, item, m);
-      text(x + cw / 2, y + 84, item.name, 18, TEXT.parchment, { fontStyle: 'bold' }).setOrigin(0.5, 0);
-      text(x + cw / 2, y + 108, item.stats, 13, TEXT.gold).setOrigin(0.5, 0);
-      text(x + 16, y + 138, 'Forges into', 11, TEXT.dim);
-      COMPONENTS.forEach((c, k) => {
-        const made = ITEMS[combineItems(id, c.id)!];
-        const have = held.includes(c.id);
-        const ig = this.add.graphics(); drawItemIcon(ig, x + 24, y + 166 + k * 22, 14, c); m.add(ig);
-        text(x + 38, y + 158 + k * 22, made.name, 12, have ? TEXT.good : TEXT.parchment, { fontStyle: have ? 'bold' : 'normal' });
-      });
-      const zone = this.add.zone(x + cw / 2, y + ch / 2, cw, ch).setInteractive({ useHandCursor: true });
-      zone.on('pointerover', () => draw(true)); zone.on('pointerout', () => draw(false));
-      zone.on('pointerdown', () => this.act(() => this.state.pickCache(i)));
-      m.add(zone);
+    draw(false);
+    this.modal.add(g);
+    const zone = this.add.zone(x + w / 2, y + h / 2, w, h).setInteractive({ useHandCursor: enabled });
+    zone.on('pointerover', () => draw(true)); zone.on('pointerout', () => draw(false));
+    if (enabled) zone.on('pointerdown', onClick);
+    this.modal.add(zone);
+    return zone;
+  }
+
+  /** Opening screen: what a campaign is, and how sharp the rivals are. */
+  private drawMenu(): void {
+    const m = this.modal;
+    m.add(this.add.rectangle(W / 2, H / 2, W, H, 0x05070b, 0.9).setInteractive());
+    this.mtext(W / 2, 92, 'WYRMGATE TACTICS', 44, TEXT.brass, { fontFamily: SERIF, fontStyle: 'bold' }).setOrigin(0.5);
+    this.mtext(W / 2, 140, 'Eight warbands march on the gate. One holds it.', 16, TEXT.parchment, { fontFamily: SERIF, fontStyle: 'italic' }).setOrigin(0.5);
+    const notes: [string, string][] = [
+      ['Seven rivals', 'Each recruits from the same tavern supply as you, chases its own bonds and builds its own items. You meet them in turn; a warband at zero health is out.'],
+      ['Monster hunts', 'Rounds 1 and 2, then every sixth round. Every monster you slay drops the component or gold it carries.'],
+      ['The Wyrmgate', 'Every sixth round the gate offers heroes bearing items. Everyone takes one, and the most wounded warband chooses first.'],
+      ['Scouting', 'Your next foe stands across the board while you plan. Click any banner along the top to study another warband.'],
+    ];
+    notes.forEach(([head, body], i) => {
+      const x = 150 + (i % 2) * 500, y = 190 + Math.floor(i / 2) * 96;
+      this.mtext(x, y, head, 16, TEXT.gold, { fontStyle: 'bold' });
+      this.mtext(x, y + 22, body, 13, TEXT.parchment, { wordWrap: { width: 460 }, lineSpacing: 3 });
     });
-    if (held.length) text(W / 2, 516, 'Green recipes use a component you already hold.', 12, TEXT.good).setOrigin(0.5);
+    this.mtext(W / 2, 404, 'How sharp are your rivals?', 15, TEXT.dim).setOrigin(0.5);
+    const cw = 300, gap = 24, x0 = W / 2 - (3 * cw + 2 * gap) / 2;
+    DIFFICULTIES.forEach((d, i) => {
+      const x = x0 + i * (cw + gap), y = 430;
+      this.mcard(x, y, cw, 130, true, () => {
+        difficulty = i;
+        this.lobby = new Lobby(Date.now(), d);
+        this.menu = false; this.dirty = true;
+      }, i === difficulty ? COLOR.brass : COLOR.panelEdge);
+      this.mtext(x + cw / 2, y + 22, d.name, 24, i === difficulty ? TEXT.gold : TEXT.parchment, { fontFamily: SERIF, fontStyle: 'bold' }).setOrigin(0.5, 0);
+      this.mtext(x + cw / 2, y + 62, d.text, 13, TEXT.parchment, { align: 'center', wordWrap: { width: cw - 36 }, lineSpacing: 3 }).setOrigin(0.5, 0);
+    });
+    this.mtext(W / 2, 590, 'Pick one to begin.', 13, TEXT.dim).setOrigin(0.5);
+  }
+
+  /** The Wyrmgate: a shared draft. Offerings in a row, the choosing order beneath, most wounded first. */
+  private drawGate(): void {
+    const L = this.lobby, d = L.draft!, m = this.modal;
+    m.add(this.add.rectangle(W / 2, H / 2, W, H, 0x05070b, 0.86).setInteractive());
+    const turn = L.draftTurn;
+    this.mtext(W / 2, 56, 'THE WYRMGATE OPENS', 36, TEXT.brass, { fontFamily: SERIF, fontStyle: 'bold' }).setOrigin(0.5);
+    const sub = L.draftDone ? 'The gate closes.' : turn === YOU ? 'Your turn. Claim one offering: the hero joins your bench, carrying the item.'
+      : `${L.seats[turn!].name} is choosing…`;
+    this.mtext(W / 2, 98, sub, 15, turn === YOU ? TEXT.gold : TEXT.parchment, { fontStyle: turn === YOU ? 'bold' : 'normal' }).setOrigin(0.5);
+
+    const n = d.offers.length, cw = 128, gap = 8, ch = 268;
+    const x0 = W / 2 - (n * cw + (n - 1) * gap) / 2, y = 130;
+    d.offers.forEach((o, i) => {
+      const x = x0 + i * (cw + gap);
+      const def = UNITS[o.defId], item = ITEMS[o.item];
+      const open = o.takenBy === null;
+      const mine = turn === YOU && open;
+      const zone = this.mcard(x, y, cw, ch, mine, () => this.act(() => { L.draftPick(i); this.gateClock = 0; }), open ? COST_COLOR[def.cost] : COLOR.panelEdge);
+      zone.on('pointerover', (p: Phaser.Input.Pointer) => this.showTip(p.x, p.y, ...this.unitTip(def, 1, [o.item])));
+      zone.on('pointerout', () => this.hideTip());
+      const a = open ? 1 : 0.3;
+      const token = new UnitToken(this, x + cw / 2, y + 52, def, 1, 0, false, [], 28, false).setAlpha(a);
+      m.add(token);
+      this.mtext(x + cw / 2, y + 100, def.name, 12, TEXT.parchment, { fontStyle: 'bold', align: 'center', wordWrap: { width: cw - 12 } }).setOrigin(0.5, 0).setAlpha(a);
+      this.mtext(x + cw / 2, y + 136, unitTraits(def).map(t => TRAITS[t].name).join('\n'), 11, TEXT.dim, { align: 'center', lineSpacing: 1 }).setOrigin(0.5, 0).setAlpha(a);
+      const owned = this.state.units.filter(u => u.defId === o.defId).reduce((k, u) => k + Math.pow(3, u.star - 1), 0);
+      if (owned && open) this.mtext(x + cw / 2, y + 180, `you own ×${owned}`, 11, owned % 3 === 2 ? TEXT.good : TEXT.dim).setOrigin(0.5, 0);
+      const ic = this.add.container(0, 0).setAlpha(a); m.add(ic);
+      this.itemIcon(x + cw / 2, y + 212, 34, item, ic);
+      this.mtext(x + cw / 2, y + 234, item.name, 11, TEXT.gold, { align: 'center', wordWrap: { width: cw - 10 } }).setOrigin(0.5, 0).setAlpha(a);
+      if (!open) {
+        const by = L.seats[o.takenBy!];
+        const g = this.add.graphics(); g.fillStyle(0x000000, 0.7); g.fillCircle(x + cw / 2, y + 52, 19); g.fillStyle(by.color, 1); g.fillCircle(x + cw / 2, y + 52, 16); m.add(g);
+        this.mtext(x + cw / 2, y + 52, by.sigil, by.sigil.length > 2 ? 9 : 12, '#141018', { fontStyle: 'bold' }).setOrigin(0.5);
+        this.mtext(x + cw / 2, y + 178, by.id === YOU ? 'claimed by you' : `claimed by\n${by.short}`, 11, by.id === YOU ? '#7fe3d8' : TEXT.parchment, { fontStyle: 'bold', align: 'center' }).setOrigin(0.5, 0);
+      }
+    });
+
+    // choosing order
+    this.mtext(W / 2, 424, 'Choosing order: lowest health first', 12, TEXT.dim).setOrigin(0.5);
+    const ow = 96, ox0 = W / 2 - d.order.length * ow / 2;
+    d.order.forEach((id, i) => {
+      const seat = L.seats[id], x = ox0 + i * ow + ow / 2, cur = i === d.turn, done = i < d.turn;
+      const g = this.add.graphics().setAlpha(done ? 0.35 : 1);
+      if (cur) { g.lineStyle(3, COLOR.parchment, 1); g.strokeCircle(x, 468, 21); }
+      g.fillStyle(seat.color, 1); g.fillCircle(x, 468, 16);
+      m.add(g);
+      this.mtext(x, 468, seat.sigil, seat.sigil.length > 2 ? 9 : 12, '#141018', { fontStyle: 'bold' }).setOrigin(0.5).setAlpha(done ? 0.35 : 1);
+      this.mtext(x, 494, seat.short, 11, id === YOU ? '#7fe3d8' : cur ? TEXT.parchment : TEXT.dim, { fontStyle: cur ? 'bold' : 'normal' }).setOrigin(0.5, 0);
+      this.mtext(x, 509, `${seat.state.hp} hp`, 10, TEXT.dim).setOrigin(0.5, 0);
+    });
+    this.mtext(W / 2, 560, 'Hover an offering for details. With a full bench the hero is paid out in gold and the item goes to your stash.', 12, TEXT.dim).setOrigin(0.5);
   }
 
   private drawTavern(): void {
@@ -460,15 +637,30 @@ export class GameScene extends Phaser.Scene {
   }
 
   private drawGameOver(): void {
-    const s = this.state;
-    const shade = this.add.rectangle(W / 2, H / 2, W, H, 0x000000, 0.72).setInteractive();
+    const L = this.lobby;
+    const place = L.you.place, won = place === 1;
+    const shade = this.add.rectangle(W / 2, H / 2, W, H, 0x000000, 0.8).setInteractive();
     this.ui.add(shade);
-    this.label(W / 2, 250, s.victory ? 'VICTORY' : 'DEFEAT', 64, s.victory ? TEXT.gold : TEXT.bad, { fontFamily: SERIF, fontStyle: 'bold' }).setOrigin(0.5);
-    this.label(W / 2, 320, s.victory ? `${RIVAL_NAME} is overthrown in round ${s.round}.` : `Your warband falls to ${RIVAL_NAME} in round ${s.round}.`, 18).setOrigin(0.5);
-    this.button(W / 2 - 110, 370, 220, 54, 'New campaign', true, () => this.scene.restart(), 0x7a2f22, 18);
+    this.label(W / 2, 110, won ? 'THE GATE IS YOURS' : 'YOUR WARBAND FALLS', 54, won ? TEXT.gold : TEXT.bad, { fontFamily: SERIF, fontStyle: 'bold' }).setOrigin(0.5);
+    const champ = L.seats.find(s => s.place === 1);
+    this.label(W / 2, 166, won ? `Champion of eight after ${L.report?.round ?? L.round} rounds, on ${DIFFICULTIES[difficulty].name}.`
+      : `You placed ${ordinal(place)} of ${L.seats.length}, out in round ${L.report?.round ?? L.round}. ${champ ? `${champ.name} took the gate.` : ''}`, 17).setOrigin(0.5);
+    [...L.seats].sort((a, b) => a.place - b.place).forEach((seat, i) => {
+      const y = 208 + i * 38, x = W / 2 - 230, me = seat.id === YOU;
+      const g = this.add.graphics();
+      g.fillStyle(me ? 0x1d3540 : 0x161c29, 1); g.fillRoundedRect(x, y, 460, 32, 6);
+      g.fillStyle(seat.color, 1); g.fillCircle(x + 64, y + 16, 11);
+      this.ui.add(g);
+      this.label(x + 14, y + 7, ordinal(seat.place), 15, seat.place === 1 ? TEXT.gold : TEXT.dim, { fontStyle: 'bold' });
+      this.label(x + 64, y + 16, seat.sigil, seat.sigil.length > 2 ? 8 : 10, '#141018', { fontStyle: 'bold' }).setOrigin(0.5);
+      this.label(x + 86, y + 7, me ? 'You' : seat.name, 15, me ? '#7fe3d8' : TEXT.parchment, { fontStyle: 'bold' });
+      this.label(x + 446, y + 9, me ? '' : seat.title, 12, TEXT.dim).setOrigin(1, 0);
+    });
+    this.button(W / 2 - 110, 528, 220, 54, 'New campaign', true, () => this.scene.restart(), 0x7a2f22, 18);
   }
 
-  private toast(msg: string, color: string): void {
+  private toast(msg: string, color: string, delay = 0): void {
+    if (delay) { this.time.delayedCall(delay, () => this.toast(msg, color)); return; }
     const t = this.add.text(610, 582, msg, { fontFamily: SERIF, fontSize: '20px', color, fontStyle: 'bold', stroke: '#000000', strokeThickness: 4, resolution: 2 }).setOrigin(0.5).setDepth(60);
     this.tweens.add({ targets: t, y: 540, alpha: 0, duration: 1600, ease: 'Cubic.easeIn', onComplete: () => t.destroy() });
   }
@@ -535,16 +727,21 @@ export class GameScene extends Phaser.Scene {
   // Battle: drive the sim on a fixed timestep and draw its events
   // =====================================================================
   private startBattle(): void {
-    if (this.state.phase !== 'planning' || this.dragging || !this.state.boardUnits.length || this.state.cache) return;
-    const inits = this.state.startCombat();
+    if (this.menu || this.state.phase !== 'planning' || this.dragging || !this.state.boardUnits.length || this.lobby.draft) return;
+    this.scout = null;
+    const inits = this.lobby.startCombat();
     if (!inits) return;
-    this.sim = new CombatSim(inits, this.state.rng.int(1e9));
+    this.sim = new CombatSim(inits, this.lobby.rng.int(1e9));
+    const hunted = this.lobby.kind === 'hunt' ? this.lobby.huntBoard : [];
+    let foeIdx = 0;
     this.acc = 0; this.ending = false;
     for (const u of this.sim.units) {
       const start = hexXY(u.prevCol, u.prevRow);
-      const token = new UnitToken(this, start.x, start.y, u.def, u.star, u.team, true, u.items);
+      const prey = u.team === 1 ? hunted[foeIdx++] : undefined; // monsters wear their loot where items would go
+      const token = new UnitToken(this, start.x, start.y, u.def, u.star, u.team, true, prey?.lootItem ? [prey.lootItem] : u.items);
       token.setInteractive();
-      token.on('pointerover', (p: Phaser.Input.Pointer) => this.showTip(p.x, p.y, ...this.unitTip(u.def, u.star, u.items)));
+      const note = prey ? this.lootNote(prey) : '';
+      token.on('pointerover', (p: Phaser.Input.Pointer) => this.showTip(p.x, p.y, ...this.unitTip(u.def, u.star, u.items, note)));
       token.on('pointerout', () => this.hideTip());
       if (u.team === 1) { token.setAlpha(0); this.tweens.add({ targets: token, alpha: 1, duration: 300 }); }
       this.combatTokens.set(u.uid, token);
@@ -554,6 +751,7 @@ export class GameScene extends Phaser.Scene {
 
   update(_time: number, delta: number): void {
     if (this.dirty && !this.dragging) { this.dirty = false; this.refresh(); }
+    this.tickGate(delta);
     const sim = this.sim;
     if (!sim) return;
     this.acc += Math.min(delta, 100) / 1000 * this.speed;
@@ -583,16 +781,35 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
+  /** While the Wyrmgate is open, rivals take their turns one beat at a time so you can watch the offerings go. */
+  private tickGate(delta: number): void {
+    const L = this.lobby;
+    if (!L.draft || this.menu) { this.gateClock = 0; return; }
+    if (!L.draftDone && L.draftTurn === YOU) return;
+    this.gateClock += delta;
+    if (this.gateClock < (L.draftDone ? 1300 : 650)) return;
+    this.gateClock = 0;
+    if (L.draftDone) L.closeGate(); else L.draftAiPick();
+    this.dirty = true;
+  }
+
   private finishBattle(): void {
     const sim = this.sim;
     if (!sim || sim.winner === null) return;
-    const r = this.state.resolveCombat(sim.winner, sim.units);
+    const L = this.lobby;
+    const r = L.resolveRound({ winner: sim.winner, finalUnits: sim.units });
     for (const t of this.combatTokens.values()) t.destroy();
     this.combatTokens.clear();
     this.sim = null;
-    if (r.damageToPlayer) this.toast(`You take ${r.damageToPlayer} damage`, TEXT.bad);
-    else if (r.damageToRival) this.toast(`${RIVAL_NAME} takes ${r.damageToRival} damage`, TEXT.good);
     this.dirty = true;
+    if (!r || L.over) return;
+    let wait = 0;
+    const say = (msg: string, color: string) => { this.toast(msg, color, wait); wait += 700; };
+    if (r.taken) say(`You take ${r.taken} damage`, TEXT.bad);
+    else if (r.dealt && r.foe.kind === 'rival') say(`${L.seats[r.foe.seatId].short} takes ${r.dealt} damage`, TEXT.good);
+    const loot = [...r.lootItems.map(id => ITEMS[id].name), r.lootGold ? `${r.lootGold} gold` : ''].filter(Boolean);
+    if (loot.length) say(`Loot: ${loot.join(', ')}`, TEXT.gold);
+    for (const id of r.fallen) if (id !== YOU) say(`${L.seats[id].name} has fallen`, TEXT.parchment);
   }
 
   private floatText(x: number, y: number, s: string, color: string, size = 14): void {
