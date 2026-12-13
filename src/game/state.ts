@@ -4,13 +4,14 @@
  */
 import { CONFIG, streakBonus } from '../data/config';
 import { UNIT_LIST, UNITS } from '../data/units';
+import { COMPONENTS, addItem } from '../data/items';
 import type { CombatUnit, CombatUnitInit, Team } from '../sim/combat';
 import { COLS, PLAYER_ROW_MIN, ROWS } from '../sim/hex';
 import { RNG } from '../sim/rng';
 import { generateEnemyBoard, type EnemyUnit } from './opponent';
 
 export type Loc = { zone: 'bench'; idx: number } | { zone: 'board'; col: number; row: number };
-export interface OwnedUnit { uid: number; defId: string; star: number; loc: Loc }
+export interface OwnedUnit { uid: number; defId: string; star: number; loc: Loc; items: string[] }
 export type Phase = 'planning' | 'combat' | 'over';
 
 export interface RoundResult {
@@ -50,6 +51,10 @@ export class GameState {
   victory: boolean | null = null;
   /** Names of heroes that starred up since the UI last looked (for feedback). */
   starUps: { defId: string; star: number }[] = [];
+  /** Loose items not yet given to a hero. */
+  stash: string[] = [];
+  /** Components on offer from the quartermaster's cache; the player takes one before battle. */
+  cache: string[] | null = null;
   readonly rng: RNG;
   private nextUid = 1;
 
@@ -57,6 +62,7 @@ export class GameState {
     this.rng = new RNG(seed);
     for (const u of UNIT_LIST) this.pool[u.id] = CONFIG.poolSize[u.cost];
     this.rollShop();
+    this.maybeOfferCache();
   }
 
   // ---------- queries ----------
@@ -118,7 +124,7 @@ export class GameState {
     const cost = UNITS[defId].cost;
     if (this.gold < cost) return false;
     const idx = this.freeBenchIdx();
-    const unit: OwnedUnit = { uid: this.nextUid++, defId, star: 1, loc: { zone: 'bench', idx } };
+    const unit: OwnedUnit = { uid: this.nextUid++, defId, star: 1, loc: { zone: 'bench', idx }, items: [] };
     this.units.push(unit);
     this.combine();
     if (idx < 0 && this.units.includes(unit)) { // no room and no star-up: undo
@@ -138,6 +144,41 @@ export class GameState {
     this.units = this.units.filter(u => u !== unit);
     this.gold += sellValue(unit.defId, unit.star);
     this.pool[unit.defId] += Math.pow(3, unit.star - 1);
+    this.stash.push(...unit.items);
+    return true;
+  }
+
+  // ---------- items ----------
+  private maybeOfferCache(): void {
+    const r = this.round - CONFIG.cacheFirstRound;
+    if (r < 0 || r % CONFIG.cacheEvery !== 0) return;
+    this.cache = this.rng.shuffle(COMPONENTS.map(c => c.id)).slice(0, CONFIG.cacheChoices);
+  }
+
+  /** Take one component from the cache on offer. */
+  pickCache(i: number): boolean {
+    if (!this.cache || i < 0 || i >= this.cache.length) return false;
+    this.stash.push(this.cache[i]);
+    this.cache = null;
+    return true;
+  }
+
+  /** Why a stash item cannot go on a hero right now, or null if it can. */
+  equipBlocker(stashIdx: number, uid: number): string | null {
+    const unit = this.units.find(u => u.uid === uid);
+    const item = this.stash[stashIdx];
+    if (!unit || !item || this.phase === 'over') return 'Nothing to equip';
+    if (this.phase === 'combat' && unit.loc.zone === 'board') return 'Wait for the battle to end';
+    if (!addItem(unit.items, item)) return `${UNITS[unit.defId].name.split(',')[0]} is carrying all they can`;
+    return null;
+  }
+
+  /** Give a stash item to a hero. Two components on one hero fuse into a full item. Items stay until the hero is sold. */
+  equip(stashIdx: number, uid: number): boolean {
+    if (this.equipBlocker(stashIdx, uid)) return false;
+    const unit = this.units.find(u => u.uid === uid)!;
+    unit.items = addItem(unit.items, this.stash[stashIdx])!;
+    this.stash.splice(stashIdx, 1);
     return true;
   }
 
@@ -161,6 +202,11 @@ export class GameState {
         group.sort((a, b) => rank(a) - rank(b));
         const [keeper, a, b] = group;
         this.units = this.units.filter(u => u !== a && u !== b);
+        // The merged copies hand their items to the keeper; whatever does not fit goes back to the stash.
+        for (const item of [...a.items, ...b.items]) {
+          const next = addItem(keeper.items, item);
+          if (next) keeper.items = next; else this.stash.push(item);
+        }
         keeper.star++;
         this.starUps.push({ defId: keeper.defId, star: keeper.star });
         changed = true;
@@ -187,14 +233,14 @@ export class GameState {
 
   // ---------- round flow ----------
   startCombat(): CombatUnitInit[] | null {
-    if (this.phase !== 'planning') return null;
+    if (this.phase !== 'planning' || this.cache) return null;
     this.phase = 'combat';
     this.enemyBoard = generateEnemyBoard(this.round, this.rng);
     const inits: CombatUnitInit[] = [];
     for (const u of this.boardUnits) {
-      if (u.loc.zone === 'board') inits.push({ defId: u.defId, star: u.star, team: 0, col: u.loc.col, row: u.loc.row });
+      if (u.loc.zone === 'board') inits.push({ defId: u.defId, star: u.star, team: 0, col: u.loc.col, row: u.loc.row, items: u.items });
     }
-    for (const e of this.enemyBoard) inits.push({ defId: e.defId, star: e.star, team: 1, col: e.col, row: e.row });
+    for (const e of this.enemyBoard) inits.push({ defId: e.defId, star: e.star, team: 1, col: e.col, row: e.row, items: e.items });
     return inits;
   }
 
@@ -233,6 +279,7 @@ export class GameState {
     if (!this.shopLocked) this.rollShop();
     this.phase = 'planning';
     this.combine();
+    this.maybeOfferCache();
     return this.lastResult;
   }
 }

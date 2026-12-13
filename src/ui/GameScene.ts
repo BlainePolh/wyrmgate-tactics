@@ -1,14 +1,15 @@
 import * as Phaser from 'phaser';
 import { CONFIG } from '../data/config';
 import { TRAITS, activeTierIndex, countTraits } from '../data/traits';
-import type { TraitDef, UnitDef } from '../data/types';
-import { STAR_MULT, UNITS } from '../data/units';
+import { COMPONENTS, ITEMS, combineItems } from '../data/items';
+import type { ItemDef, TraitDef, UnitDef } from '../data/types';
+import { STAR_MULT, UNITS, unitTraits } from '../data/units';
 import { RIVAL_NAME } from '../game/opponent';
 import { GameState, sellValue, type Loc, type OwnedUnit } from '../game/state';
 import { CombatSim, TICK, type CombatEvent } from '../sim/combat';
 import { COLS, PLAYER_ROW_MIN, ROWS } from '../sim/hex';
-import { CLASS_ABBR, UnitToken } from './UnitToken';
-import { BENCH_DX, BENCH_X0, BENCH_Y, COLOR, COST_COLOR, H, HEX, LEFT_W, RIGHT_X, TEXT, W, benchXY, hexXY } from './theme';
+import { UnitToken, classAbbr, drawItemIcon, shortName } from './UnitToken';
+import { BENCH_DX, BENCH_X0, BENCH_Y, COLOR, COST_COLOR, H, HEX, LEFT_W, RIGHT_X, STASH_X, TEXT, W, benchXY, hexXY } from './theme';
 
 const FONT = 'Trebuchet MS, Verdana, sans-serif';
 const SERIF = 'Georgia, "Times New Roman", serif';
@@ -19,6 +20,8 @@ export class GameScene extends Phaser.Scene {
   sim: CombatSim | null = null;
   private ui!: Phaser.GameObjects.Container;
   private tokens: UnitToken[] = [];
+  private tokenUids = new Map<UnitToken, number>();
+  private modal!: Phaser.GameObjects.Container;
   private combatTokens = new Map<number, UnitToken>();
   private tip!: Phaser.GameObjects.Container;
   private dropHint!: Phaser.GameObjects.Graphics;
@@ -38,6 +41,7 @@ export class GameScene extends Phaser.Scene {
     this.drawStatic();
     this.dropHint = this.add.graphics().setDepth(4);
     this.ui = this.add.container(0, 0).setDepth(5);
+    this.modal = this.add.container(0, 0).setDepth(80);
     this.tip = this.add.container(0, 0).setDepth(100).setVisible(false);
     const kb = this.input.keyboard!;
     kb.on('keydown-R', () => this.act(() => this.state.reroll()));
@@ -74,10 +78,6 @@ export class GameScene extends Phaser.Scene {
     }
     this.add.text(LEFT_W / 2, 30, 'WYRMGATE', { fontFamily: SERIF, fontSize: '26px', color: TEXT.brass, fontStyle: 'bold', resolution: 2 }).setOrigin(0.5);
     this.add.text(LEFT_W / 2, 60, 'T A C T I C S', { fontFamily: SERIF, fontSize: '14px', color: TEXT.parchment, resolution: 2 }).setOrigin(0.5);
-    this.add.text(16, H - 132, [
-      'Drag heroes from the bench', 'onto your half of the board.', '', 'Three copies of a hero merge', 'into a stronger star rank.', '',
-      'Drop a hero on the Tavern', 'to sell it (or hover + S).',
-    ].join('\n'), { fontFamily: FONT, fontSize: '12px', color: TEXT.dim, lineSpacing: 2, resolution: 2 });
   }
 
   private hexPath(g: Phaser.GameObjects.Graphics, x: number, y: number, r: number): void {
@@ -140,7 +140,7 @@ export class GameScene extends Phaser.Scene {
   }
   private hideTip(): void { this.tip.setVisible(false); }
 
-  private unitTip(def: UnitDef, star: number): [string, string] {
+  private unitTip(def: UnitDef, star: number, items: string[] = []): [string, string] {
     const m = STAR_MULT[star - 1];
     const ab = def.ability;
     const desc = ab.desc.replace(/\{(\d)\}/g, (_, i) => {
@@ -148,13 +148,31 @@ export class GameScene extends Phaser.Scene {
       const vals = e.type === 'buff' ? e.pct : e.amount;
       return vals.map((v, s) => s === star - 1 ? `[${v}]` : `${v}`).join('/');
     });
+    const gear = items.length ? '\n\n' + items.map(id => `◆ ${ITEMS[id].name}: ${ITEMS[id].stats}${ITEMS[id].text ? '. ' + ITEMS[id].text : ''}`).join('\n') : '';
     return [
       `${def.name}  ${'★'.repeat(star)}`,
-      `${TRAITS[def.race].name} · ${TRAITS[def.class].name} · Cost ${def.cost}\n` +
+      `${unitTraits(def).map(t => TRAITS[t].name).join(' · ')} · Cost ${def.cost}\n` +
       `Health ${Math.round(def.hp * m)}   Attack ${Math.round(def.ad * m)}   Speed ${def.as.toFixed(2)}\n` +
       `Armor ${def.armor}   Resist ${def.mr}   Range ${def.range}   Mana ${def.startMana}/${def.maxMana}\n\n` +
-      `${ab.name}: ${desc}`,
+      `${ab.name}: ${desc}${gear}`,
     ];
+  }
+
+  private itemTip(item: ItemDef): [string, string] {
+    if (item.kind === 'full') {
+      const [a, b] = item.recipe!;
+      return [item.name, `${item.stats}\n${item.text}\n\nMade from ${ITEMS[a].name} + ${ITEMS[b].name}`];
+    }
+    const recipes = COMPONENTS.map(c => `+ ${c.name}: ${ITEMS[combineItems(item.id, c.id)!].name}`).join('\n');
+    return [`${item.name} (component)`, `${item.stats}\n\nGive two components to the same hero to forge a full item:\n${recipes}`];
+  }
+
+  /** An item icon with its badge letters, added to the given container (or the UI layer). */
+  private itemIcon(x: number, y: number, size: number, item: ItemDef, into: Phaser.GameObjects.Container = this.ui): void {
+    const g = this.add.graphics();
+    drawItemIcon(g, x, y, size, item);
+    const t = this.add.text(x, y, item.abbr, { fontFamily: FONT, fontSize: `${Math.round(size * 0.4)}px`, fontStyle: 'bold', color: '#ffffff', stroke: '#000000', strokeThickness: 3, resolution: 2 }).setOrigin(0.5);
+    into.add([g, t]);
   }
 
   private traitTip(t: TraitDef, count: number): [string, string] {
@@ -168,14 +186,17 @@ export class GameScene extends Phaser.Scene {
   private refresh(): void {
     const s = this.state;
     this.ui.removeAll(true);
+    this.modal.removeAll(true);
     for (const t of this.tokens) t.destroy();
     this.tokens = [];
+    this.tokenUids.clear();
     this.hideTip();
     this.hoverUid = null;
 
     this.drawTopBar();
     this.drawBonds();
     this.drawTavern();
+    this.drawStash();
 
     for (const u of s.units) {
       if (s.phase === 'over') break; // the end screen covers the board
@@ -187,8 +208,9 @@ export class GameScene extends Phaser.Scene {
     this.label(222, 566, 'fielded', 11, TEXT.dim);
 
     for (const su of s.starUps.splice(0)) {
-      this.toast(`${UNITS[su.defId].name.split(' ')[0]} reached ${'★'.repeat(su.star)}`, '#ffd23f');
+      this.toast(`${shortName(UNITS[su.defId])} reached ${'★'.repeat(su.star)}`, '#ffd23f');
     }
+    if (s.cache && s.phase === 'planning') this.drawCache(s.cache);
     if (s.phase === 'over') this.drawGameOver();
   }
 
@@ -217,35 +239,148 @@ export class GameScene extends Phaser.Scene {
 
   private drawBonds(): void {
     const s = this.state;
+    const ROW = 25;
     this.label(16, 96, 'BONDS', 13, TEXT.brass, { fontStyle: 'bold' });
     const rows = (ids: string[], y0: number, activeOnly: boolean): number => {
       const counts = countTraits(ids);
       const list = Object.entries(counts)
         .map(([id, n]) => ({ t: TRAITS[id], n, idx: activeTierIndex(TRAITS[id], n) }))
         .filter(e => !activeOnly || e.idx >= 0)
-        .sort((a, b) => (b.idx - a.idx) || (b.n - a.n) || a.t.name.localeCompare(b.t.name));
+        .sort((a, b) => (Math.min(b.idx, 0) - Math.min(a.idx, 0)) || (b.idx - a.idx) || (b.n - a.n) || a.t.name.localeCompare(b.t.name));
       let y = y0;
       for (const e of list) {
+        if (y + ROW > H - 6) break;
         const active = e.idx >= 0;
         const g = this.add.graphics();
-        if (active) { g.fillStyle(0x2a3550, 1); g.fillRoundedRect(10, y - 2, LEFT_W - 22, 26, 5); }
+        if (active) { g.fillStyle(0x2a3550, 1); g.fillRoundedRect(10, y - 1, LEFT_W - 22, ROW - 3, 5); }
         g.fillStyle(e.t.color, active ? 1 : 0.4);
-        if (e.t.kind === 'race') g.fillCircle(24, y + 11, 7); else g.fillRect(17, y + 4, 14, 14);
+        if (e.t.kind === 'race') g.fillCircle(24, y + 10, 6); else g.fillRect(18, y + 4, 12, 12);
         this.ui.add(g);
-        this.label(40, y + 3, e.t.name, 14, active ? TEXT.parchment : TEXT.dim, { fontStyle: active ? 'bold' : 'normal' });
-        const marks = e.t.tiers.map(tier => tier.count).join(' / ');
-        this.label(LEFT_W - 18, y + 3, `${e.n}  ·  ${marks}`, 13, active ? TEXT.gold : TEXT.dim).setOrigin(1, 0);
-        this.hoverZone(10, y - 2, LEFT_W - 22, 26, ...this.traitTip(e.t, e.n));
-        y += 29;
+        this.label(38, y + 2, e.t.name, 13, active ? TEXT.parchment : TEXT.dim, { fontStyle: active ? 'bold' : 'normal' });
+        const marks = e.t.tiers.map(tier => tier.count).join('/');
+        this.label(LEFT_W - 18, y + 3, `${e.n}  ·  ${marks}`, 12, active ? TEXT.gold : TEXT.dim).setOrigin(1, 0);
+        this.hoverZone(10, y - 1, LEFT_W - 22, ROW - 3, ...this.traitTip(e.t, e.n));
+        y += ROW;
       }
       return y;
     };
-    let y = rows(s.boardUnits.map(u => u.defId), 118, false);
-    if (y === 118) { this.label(16, 118, 'Field heroes that share a\nrace or class to wake\ntheir bonds.', 12, TEXT.dim, { lineSpacing: 2 }); y += 56; }
-    if (s.phase === 'combat') {
+    const fighting = s.phase === 'combat';
+    let y = rows(s.boardUnits.map(u => u.defId), 118, fighting);
+    if (y === 118) { this.label(16, 118, fighting ? 'No bonds awake.' : 'Field heroes that share a\nrace or class to wake\ntheir bonds.', 12, TEXT.dim, { lineSpacing: 2 }); y += fighting ? 22 : 56; }
+    if (fighting) {
       this.label(16, y + 10, 'RIVAL BONDS', 13, TEXT.bad, { fontStyle: 'bold' });
-      rows(s.enemyBoard.map(u => u.defId), y + 32, true);
+      if (rows(s.enemyBoard.map(u => u.defId), y + 32, true) === y + 32) this.label(16, y + 32, 'None awake.', 12, TEXT.dim);
+    } else if (y < H - 150) {
+      this.label(16, H - 132, [
+        'Drag heroes from the bench', 'onto your half of the board.', '', 'Three copies of a hero merge', 'into a stronger star rank.', '',
+        'Drop a hero on the Tavern', 'to sell it (or hover + S).',
+      ].join('\n'), 12, TEXT.dim, { lineSpacing: 2 });
     }
+  }
+
+  // =====================================================================
+  // Items: the stash beside the board, and the cache picker
+  // =====================================================================
+  private stashXY(i: number): { x: number; y: number } {
+    return { x: STASH_X + (i % 2) * 58, y: 118 + Math.floor(i / 2) * 56 };
+  }
+
+  private drawStash(): void {
+    const s = this.state;
+    if (s.phase === 'over') return;
+    this.label(STASH_X - 24, 66, 'ITEMS', 13, TEXT.brass, { fontStyle: 'bold' });
+    const g = this.add.graphics();
+    this.ui.add(g);
+    const slots = Math.max(10, s.stash.length + (s.stash.length % 2));
+    for (let i = 0; i < slots; i++) {
+      const { x, y } = this.stashXY(i);
+      g.fillStyle(COLOR.slot, 1); g.fillRoundedRect(x - 24, y - 24, 48, 48, 7);
+      g.lineStyle(1, COLOR.panelEdge, 1); g.strokeRoundedRect(x - 24, y - 24, 48, 48, 7);
+    }
+    s.stash.forEach((id, i) => this.makeItemToken(i, ITEMS[id]));
+    const next = s.round < CONFIG.cacheFirstRound ? CONFIG.cacheFirstRound
+      : s.round + ((CONFIG.cacheEvery - (s.round - CONFIG.cacheFirstRound) % CONFIG.cacheEvery) % CONFIG.cacheEvery || CONFIG.cacheEvery);
+    const y = this.stashXY(slots - 1).y + 36;
+    this.label(STASH_X - 24, y, s.stash.length ? 'Drag an item\nonto a hero.' : 'Two components on\none hero forge an item.', 11, TEXT.dim, { lineSpacing: 2 });
+    this.label(STASH_X - 24, y + 36, `Next cache: round ${next}`, 11, TEXT.dim);
+  }
+
+  private makeItemToken(idx: number, item: ItemDef): void {
+    const { x, y } = this.stashXY(idx);
+    const c = this.add.container(x, y).setDepth(12);
+    this.itemIcon(0, 0, 38, item, c);
+    c.setSize(44, 44).setInteractive({ useHandCursor: true });
+    this.input.setDraggable(c);
+    c.on('pointerover', (p: Phaser.Input.Pointer) => this.showTip(p.x, p.y, ...this.itemTip(item)));
+    c.on('pointerout', () => this.hideTip());
+    c.on('dragstart', () => {
+      this.hideTip(); this.dragging = true; c.setDepth(50);
+      const g = this.dropHint; g.clear();
+      for (const [token, uid] of this.tokenUids) {
+        g.lineStyle(3, this.state.equipBlocker(idx, uid) ? COLOR.panelEdge : COLOR.brass, 0.9);
+        g.strokeCircle(token.x, token.y, token.radius + 6);
+      }
+    });
+    c.on('drag', (_p: Phaser.Input.Pointer, dx: number, dy: number) => c.setPosition(dx, dy));
+    c.on('dragend', (p: Phaser.Input.Pointer) => {
+      this.dragging = false; this.dropHint.clear(); this.dirty = true;
+      let hit: number | null = null, best = 40;
+      for (const [token, uid] of this.tokenUids) {
+        const d = Math.hypot(token.x - p.x, token.y - p.y);
+        if (d < best) { best = d; hit = uid; }
+      }
+      if (hit === null) return;
+      const why = this.state.equipBlocker(idx, hit);
+      if (why) { this.toast(why, TEXT.bad); return; }
+      const unit = this.state.units.find(u => u.uid === hit)!;
+      const prev = [...unit.items];
+      this.state.equip(idx, hit);
+      const made = unit.items.find(i => !prev.includes(i));
+      if (made && made !== item.id) this.toast(`Forged ${ITEMS[made].name}`, TEXT.gold);
+    });
+    this.ui.add(c);
+  }
+
+  private drawCache(cache: string[]): void {
+    const m = this.modal;
+    const shade = this.add.rectangle(W / 2, H / 2, W, H, 0x000000, 0.74).setInteractive();
+    m.add(shade);
+    const text = (x: number, y: number, str: string, size: number, color: string, style: Phaser.Types.GameObjects.Text.TextStyle = {}) => {
+      const t = this.add.text(x, y, str, { fontFamily: FONT, fontSize: `${size}px`, color, resolution: 2, ...style });
+      m.add(t); return t;
+    };
+    text(W / 2, 96, "Quartermaster's Cache", 34, TEXT.brass, { fontFamily: SERIF, fontStyle: 'bold' }).setOrigin(0.5);
+    text(W / 2, 134, 'Choose one component to keep. Two components on the same hero forge a full item.', 14, TEXT.parchment).setOrigin(0.5);
+    const cw = 250, ch = 330, gap = 24;
+    const x0 = W / 2 - (cache.length * cw + (cache.length - 1) * gap) / 2;
+    const held = [...this.state.stash, ...this.state.units.flatMap(u => u.items)].filter(id => ITEMS[id].kind === 'component');
+    cache.forEach((id, i) => {
+      const item = ITEMS[id];
+      const x = x0 + i * (cw + gap), y = 170;
+      const g = this.add.graphics();
+      const draw = (hover: boolean) => {
+        g.clear();
+        g.fillStyle(hover ? 0x2c3852 : 0x1a2130, 1); g.fillRoundedRect(x, y, cw, ch, 10);
+        g.lineStyle(2, hover ? COLOR.parchment : COLOR.brass, 1); g.strokeRoundedRect(x, y, cw, ch, 10);
+      };
+      draw(false);
+      m.add(g);
+      this.itemIcon(x + cw / 2, y + 46, 52, item, m);
+      text(x + cw / 2, y + 84, item.name, 18, TEXT.parchment, { fontStyle: 'bold' }).setOrigin(0.5, 0);
+      text(x + cw / 2, y + 108, item.stats, 13, TEXT.gold).setOrigin(0.5, 0);
+      text(x + 16, y + 138, 'Forges into', 11, TEXT.dim);
+      COMPONENTS.forEach((c, k) => {
+        const made = ITEMS[combineItems(id, c.id)!];
+        const have = held.includes(c.id);
+        const ig = this.add.graphics(); drawItemIcon(ig, x + 24, y + 166 + k * 22, 14, c); m.add(ig);
+        text(x + 38, y + 158 + k * 22, made.name, 12, have ? TEXT.good : TEXT.parchment, { fontStyle: have ? 'bold' : 'normal' });
+      });
+      const zone = this.add.zone(x + cw / 2, y + ch / 2, cw, ch).setInteractive({ useHandCursor: true });
+      zone.on('pointerover', () => draw(true)); zone.on('pointerout', () => draw(false));
+      zone.on('pointerdown', () => this.act(() => this.state.pickCache(i)));
+      m.add(zone);
+    });
+    if (held.length) text(W / 2, 516, 'Green recipes use a component you already hold.', 12, TEXT.good).setOrigin(0.5);
   }
 
   private drawTavern(): void {
@@ -280,9 +415,9 @@ export class GameScene extends Phaser.Scene {
       };
       draw(false);
       const a = can ? 1 : 0.45;
-      this.label(x + 36, y + h / 2, CLASS_ABBR[def.class] ?? '', 12, '#1a1420', { fontStyle: 'bold' }).setOrigin(0.5).setAlpha(a);
-      this.label(x + 70, y + 9, def.name, 14, TEXT.parchment, { fontStyle: 'bold' }).setAlpha(a);
-      this.label(x + 70, y + 29, `${TRAITS[def.race].name} · ${TRAITS[def.class].name}`, 12, TEXT.dim).setAlpha(a);
+      this.label(x + 36, y + h / 2, classAbbr(def), 12, '#1a1420', { fontStyle: 'bold' }).setOrigin(0.5).setAlpha(a);
+      this.label(x + 70, y + 9, def.name, def.name.length > 21 ? 12 : 14, TEXT.parchment, { fontStyle: 'bold' }).setAlpha(a);
+      this.label(x + 70, y + 29, unitTraits(def).map(t => TRAITS[t].name).join(' · '), 12, TEXT.dim).setAlpha(a);
       this.label(x + 70, y + 48, `${def.cost} gold`, 13, TEXT.gold, { fontStyle: 'bold' }).setAlpha(a);
       if (owned > 0) this.label(x + w - 10, y + 48, `owned ×${owned}`, 12, owned % 3 === 2 ? TEXT.good : TEXT.dim).setOrigin(1, 0);
       const zone = this.hoverZone(x, y, w, h, ...this.unitTip(def, 1));
@@ -360,10 +495,11 @@ export class GameScene extends Phaser.Scene {
   private makeToken(u: OwnedUnit): void {
     const { x, y } = this.locXY(u.loc);
     const def = UNITS[u.defId];
-    const token = new UnitToken(this, x, y, def, u.star, 0, false).setDepth(10);
+    const token = new UnitToken(this, x, y, def, u.star, 0, false, u.items).setDepth(10);
+    this.tokenUids.set(token, u.uid);
     token.setInteractive({ useHandCursor: true });
     this.input.setDraggable(token);
-    token.on('pointerover', (p: Phaser.Input.Pointer) => { this.hoverUid = u.uid; this.showTip(p.x, p.y, ...this.unitTip(def, u.star)); });
+    token.on('pointerover', (p: Phaser.Input.Pointer) => { this.hoverUid = u.uid; this.showTip(p.x, p.y, ...this.unitTip(def, u.star, u.items)); });
     token.on('pointerout', () => { if (this.hoverUid === u.uid) this.hoverUid = null; this.hideTip(); });
     token.on('dragstart', () => { this.hideTip(); this.dragging = true; token.setDepth(50); this.drawDropHint(u); });
     token.on('drag', (_p: Phaser.Input.Pointer, dx: number, dy: number) => token.setPosition(dx, dy));
@@ -399,16 +535,16 @@ export class GameScene extends Phaser.Scene {
   // Battle: drive the sim on a fixed timestep and draw its events
   // =====================================================================
   private startBattle(): void {
-    if (this.state.phase !== 'planning' || this.dragging || !this.state.boardUnits.length) return;
+    if (this.state.phase !== 'planning' || this.dragging || !this.state.boardUnits.length || this.state.cache) return;
     const inits = this.state.startCombat();
     if (!inits) return;
     this.sim = new CombatSim(inits, this.state.rng.int(1e9));
     this.acc = 0; this.ending = false;
     for (const u of this.sim.units) {
       const start = hexXY(u.prevCol, u.prevRow);
-      const token = new UnitToken(this, start.x, start.y, u.def, u.star, u.team, true);
+      const token = new UnitToken(this, start.x, start.y, u.def, u.star, u.team, true, u.items);
       token.setInteractive();
-      token.on('pointerover', (p: Phaser.Input.Pointer) => this.showTip(p.x, p.y, ...this.unitTip(u.def, u.star)));
+      token.on('pointerover', (p: Phaser.Input.Pointer) => this.showTip(p.x, p.y, ...this.unitTip(u.def, u.star, u.items)));
       token.on('pointerout', () => this.hideTip());
       if (u.team === 1) { token.setAlpha(0); this.tweens.add({ targets: token, alpha: 1, duration: 300 }); }
       this.combatTokens.set(u.uid, token);
@@ -509,6 +645,14 @@ export class GameScene extends Phaser.Scene {
         this.ring(p.x, p.y, (e.radius + 0.5) * HEX * 1.75, e.team === 0 ? COLOR.player : COLOR.enemy, true);
         break;
       }
+      case 'revive': {
+        const t = tok(e.uid);
+        if (!t) break;
+        this.ring(t.x, t.y, 40, 0x9fe0b0, true);
+        this.floatText(t.x, t.y - 44, 'rises!', '#9fe0b0', 14);
+        break;
+      }
+      case 'note': { const t = tok(e.uid); if (t) this.floatText(t.x, t.y - 30, e.text, '#cfd8e3', 12); break; }
       case 'death': {
         const t = tok(e.uid);
         if (!t) break;

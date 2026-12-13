@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { CONFIG } from '../src/data/config';
 import { TRAITS, countTraits } from '../src/data/traits';
-import { UNIT_LIST } from '../src/data/units';
+import { UNIT_LIST, unitTraits } from '../src/data/units';
+import { COMPONENTS, FULL_ITEMS, ITEMS, addItem, combineItems } from '../src/data/items';
 import { GameState } from '../src/game/state';
 import { generateEnemyBoard } from '../src/game/opponent';
 import { CombatSim, type CombatUnitInit } from '../src/sim/combat';
@@ -13,11 +14,34 @@ import { RNG } from '../src/sim/rng';
 for (const u of UNIT_LIST) {
   assert.equal(TRAITS[u.race]?.kind, 'race', `${u.id} race`);
   assert.equal(TRAITS[u.class]?.kind, 'class', `${u.id} class`);
+  if (u.extra) assert.ok(TRAITS[u.extra] && u.extra !== u.class && u.extra !== u.race, `${u.id} extra`);
+  const slots = u.ability.desc.match(/\{\d\}/g) ?? [];
+  for (const sl of slots) assert.ok(u.ability.effects[Number(sl[1])], `${u.id} ability text`);
 }
+assert.equal(new Set(UNIT_LIST.map(u => u.id)).size, UNIT_LIST.length, 'unique hero ids');
+assert.equal(new Set(UNIT_LIST.map(u => u.name)).size, UNIT_LIST.length, 'unique hero names');
+for (const c of [1, 2, 3, 4, 5]) assert.ok(UNIT_LIST.filter(u => u.cost === c).length >= 6, `cost ${c} has heroes`);
 for (const row of CONFIG.shopOdds) assert.equal(row.reduce((a, b) => a + b, 0), 100);
 for (const t of Object.values(TRAITS)) {
-  const n = UNIT_LIST.filter(u => u.race === t.id || u.class === t.id).length;
+  const n = UNIT_LIST.filter(u => unitTraits(u).includes(t.id)).length;
   assert.ok(n >= t.tiers[t.tiers.length - 1].count, `${t.id} reachable`);
+}
+
+// --- items: every pair of components makes exactly one distinct full item ---
+{
+  const made = new Set<string>();
+  for (const a of COMPONENTS) for (const b of COMPONENTS) {
+    const id = combineItems(a.id, b.id);
+    assert.ok(id && ITEMS[id].kind === 'full', `${a.id}+${b.id}`);
+    assert.equal(id, combineItems(b.id, a.id));
+    made.add(id!);
+  }
+  assert.equal(made.size, FULL_ITEMS.length);
+  assert.equal(made.size, COMPONENTS.length * (COMPONENTS.length + 1) / 2);
+  assert.equal(new Set(FULL_ITEMS.map(i => i.abbr)).size, FULL_ITEMS.length, 'unique item badges');
+  assert.deepEqual(addItem(['whetstone'], 'rivet'), ['sunderer']);
+  assert.deepEqual(addItem(['kingsfall', 'girdle', 'rivet'], 'rivet'), ['kingsfall', 'girdle', 'thornmail']);
+  assert.equal(addItem(['kingsfall', 'girdle', 'thornmail'], 'rivet'), null);
 }
 
 // --- hex grid ---
@@ -71,8 +95,35 @@ assert.equal(neighbors(3, 3).length, 6);
   assert.equal(g.units.length, 8);
 }
 
+{ // items: cache, equip, fuse, merge on star-up, return on sale
+  const g = new GameState(3); g.gold = 100;
+  assert.equal(g.cache, null, 'no cache in round 1');
+  g.shop = ['brannoc', 'brannoc', 'brannoc', 'sylwen', null];
+  g.buy(0); g.buy(1);
+  g.stash = ['whetstone', 'rivet', 'heartroot', 'moonvial', 'spellshard'];
+  const [a, b] = g.units;
+  assert.ok(g.equip(0, a.uid)); assert.ok(g.equip(0, a.uid));
+  assert.deepEqual(a.items, ['sunderer']);
+  assert.ok(g.equip(0, b.uid));
+  g.buy(2); // star-up: b's heartroot moves to the keeper
+  assert.equal(g.units.length, 1);
+  assert.deepEqual(g.units[0].items, ['sunderer', 'heartroot']);
+  assert.ok(g.equip(0, g.units[0].uid));
+  assert.deepEqual(g.units[0].items, ['sunderer', 'phoenix']);
+  assert.ok(g.sell(g.units[0].uid));
+  assert.deepEqual(g.stash, ['spellshard', 'sunderer', 'phoenix']);
+  // the cache appears on schedule and blocks battle until a pick is made
+  g.buy(3); g.moveUnit(g.units[0].uid, { zone: 'board', col: 3, row: 4 });
+  const sim = new CombatSim(g.startCombat()!, 1); g.resolveCombat(sim.runToEnd(), sim.units);
+  assert.equal(g.round, 2); assert.equal((g.cache as string[] | null)?.length, 3);
+  assert.equal(g.startCombat(), null, 'must pick from the cache first');
+  assert.ok(g.pickCache(1)); assert.equal(g.stash.length, 4);
+  assert.ok(g.startCombat());
+}
+
 // --- trait counting ---
 assert.deepEqual(countTraits(['brannoc', 'brannoc', 'serah']), { human: 2, fighter: 1, cleric: 1 });
+assert.deepEqual(countTraits(['aldric', 'caldus']), { human: 2, fighter: 1, paladin: 2, cleric: 1 });
 
 // --- combat ---
 {
@@ -92,6 +143,32 @@ assert.deepEqual(countTraits(['brannoc', 'brannoc', 'serah']), { human: 2, fight
     { defId: 'sylwen', star: 1, team: 1, col: 3, row: 1 },
   ], 3);
   assert.ok(leap.units.filter(u => u.team === 0).every(u => u.row === 0), 'rogues start on the enemy back row');
+  // undead rise once; a phoenix feather does the same for anyone
+  const rise = new CombatSim([
+    { defId: 'rattlejack', star: 1, team: 0, col: 2, row: 4 }, { defId: 'mournveil', star: 1, team: 0, col: 4, row: 7 },
+    { defId: 'brannoc', star: 2, team: 1, col: 3, row: 3, items: ['phoenix'] },
+  ], 3);
+  let revives = 0;
+  while (rise.winner === null) { rise.step(0.05); revives += rise.events.filter(e => e.type === 'revive').length; rise.events.length = 0; }
+  assert.ok(revives >= 1, 'something rose from death');
+  assert.ok(rise.units.every(u => !u.revived || u.m.revivePct > 0));
+  // items change stats; a kitted hero beats a bare copy of itself
+  const kit = new CombatSim([
+    { defId: 'morga', star: 1, team: 0, col: 3, row: 4, items: ['kingsfall', 'girdle', 'thornmail'] },
+    { defId: 'morga', star: 1, team: 1, col: 3, row: 3 },
+  ], 5);
+  assert.equal(kit.units[0].maxHp, kit.units[1].maxHp + 500);
+  assert.equal(kit.runToEnd(), 0);
+  // every hero and every item survives a fight without breaking the sim
+  for (const [i, u] of UNIT_LIST.entries()) {
+    const item = FULL_ITEMS[i % FULL_ITEMS.length].id;
+    const s = new CombatSim([
+      { defId: u.id, star: 2, team: 0, col: 3, row: 4, items: [item] }, { defId: 'serah', star: 1, team: 0, col: 3, row: 7 },
+      { defId: 'bolgrim', star: 2, team: 1, col: 3, row: 3, items: [FULL_ITEMS[(i + 9) % FULL_ITEMS.length].id] }, { defId: 'urzoth', star: 1, team: 1, col: 2, row: 0 },
+    ], i);
+    s.runToEnd();
+    for (const cu of s.units) assert.ok(Number.isFinite(cu.hp) && Number.isFinite(cu.mana) && Number.isFinite(cu.shield), `${u.id} finite`);
+  }
   // no two living units ever share a hex
   const big = new CombatSim([
     ...generateEnemyBoard(20, new RNG(5)).map(e => ({ ...e, team: 1 as const })),
@@ -124,6 +201,7 @@ assert.deepEqual(countTraits(['brannoc', 'brannoc', 'serah']), { human: 2, fight
   for (let seed = 1; seed <= 40; seed++) {
     const g = new GameState(seed);
     while (g.phase !== 'over' && g.round < 80) {
+      if (g.cache) g.pickCache(0);
       // naive bot: keep 10+ gold when possible, buy whatever is affordable, field the priciest heroes
       for (let i = 0; i < 5; i++) { const id = g.shop[i]; if (id && g.gold - UNIT_LIST.find(u => u.id === id)!.cost >= (g.round > 4 ? 10 : 0)) g.buy(i); }
       while (g.gold >= 34 && g.level < 9) g.buyXp();
@@ -136,6 +214,8 @@ assert.deepEqual(countTraits(['brannoc', 'brannoc', 'serah']), { human: 2, fight
         const row = def.range <= 1 ? 4 : 7;
         for (let c = 0; c < 7; c++) { const col = (3 + c) % 7; if (!g.unitAt({ zone: 'board', col, row })) { if (g.moveUnit(u.uid, { zone: 'board', col, row })) n++; break; } }
       }
+      // hand every loose item to the first fielded hero that can take it
+      for (let i = g.stash.length - 1; i >= 0; i--) for (const u of g.boardUnits) if (g.equip(i, u.uid)) break;
       const sim = new CombatSim(g.startCombat()!, seed * 1000 + g.round);
       g.resolveCombat(sim.runToEnd(), sim.units);
     }
