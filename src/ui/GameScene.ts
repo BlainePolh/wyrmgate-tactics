@@ -8,8 +8,8 @@ import { Lobby, YOU, type FoeUnit, type Seat } from '../game/lobby';
 import { sellValue, type GameState, type Loc, type OwnedUnit } from '../game/state';
 import { CombatSim, TICK, type CombatEvent } from '../sim/combat';
 import { COLS, PLAYER_ROW_MIN, ROWS } from '../sim/hex';
-import { preloadSprites, sharpenSprites } from './sprites';
-import { UnitToken, classAbbr, drawItemIcon, shortName } from './UnitToken';
+import { hasSprite, preloadSprites, sceneKey, sharpenSprites, spriteKey } from './sprites';
+import { UnitToken, classAbbr, drawItemIcon, itemArt, shortName } from './UnitToken';
 import { BENCH_DX, BENCH_X0, BENCH_Y, COLOR, COST_COLOR, H, HEX, LEFT_W, RIGHT_X, STASH_X, TEXT, W, benchXY, hexXY } from './theme';
 
 const FONT = 'Trebuchet MS, Verdana, sans-serif';
@@ -78,7 +78,10 @@ export class GameScene extends Phaser.Scene {
     g.fillStyle(COLOR.panel, 1); g.fillRect(0, 0, LEFT_W, H); g.fillRect(RIGHT_X, 0, W - RIGHT_X, H);
     g.fillStyle(COLOR.panelEdge, 1); g.fillRect(LEFT_W - 2, 0, 2, H); g.fillRect(RIGHT_X, 0, 2, H);
     g.fillStyle(COLOR.brass, 0.5); g.fillRect(16, 84, LEFT_W - 34, 1);
-    for (let row = 0; row < ROWS; row++) {
+    // Baked battlefield art (tools/art/board.py); plain hexes when it is missing.
+    const baked = this.textures.exists(sceneKey('board'));
+    if (baked) this.add.image(356, 68, sceneKey('board')).setOrigin(0, 0);
+    for (let row = 0; row < (baked ? 0 : ROWS); row++) {
       for (let col = 0; col < COLS; col++) {
         const { x, y } = hexXY(col, row);
         g.fillStyle(row >= PLAYER_ROW_MIN ? COLOR.hexPlayer : COLOR.hexEnemy, 1);
@@ -184,6 +187,8 @@ export class GameScene extends Phaser.Scene {
 
   /** An item icon with its badge letters, added to the given container (or the UI layer). */
   private itemIcon(x: number, y: number, size: number, item: ItemDef, into: Phaser.GameObjects.Container = this.ui): void {
+    const a = itemArt(this, x, y, size, item);
+    if (a) { into.add(a); return; }
     const g = this.add.graphics();
     drawItemIcon(g, x, y, size, item);
     const t = this.add.text(x, y, item.abbr, { fontFamily: FONT, fontSize: `${Math.round(size * 0.4)}px`, fontStyle: 'bold', color: '#ffffff', stroke: '#000000', strokeThickness: 3, resolution: 2 }).setOrigin(0.5);
@@ -592,11 +597,16 @@ export class GameScene extends Phaser.Scene {
         g.fillStyle(hover && can ? 0x2c3852 : 0x222a3c, 1); g.fillRoundedRect(x, y, w, h, 8);
         g.lineStyle(2, COST_COLOR[def.cost], can ? 1 : 0.4); g.strokeRoundedRect(x, y, w, h, 8);
         g.fillStyle(COST_COLOR[def.cost], can ? 1 : 0.4); g.fillCircle(x + 36, y + h / 2, 24);
-        g.fillStyle(TRAITS[def.race].color, can ? 1 : 0.4); g.fillCircle(x + 36, y + h / 2, 20);
+        g.fillStyle(art ? 0x161a26 : TRAITS[def.race].color, art ? 1 : can ? 1 : 0.4); g.fillCircle(x + 36, y + h / 2, art ? 22 : 20);
       };
+      const art = hasSprite(this, def.id);
       draw(false);
       const a = can ? 1 : 0.45;
-      this.label(x + 36, y + h / 2, classAbbr(def), 12, '#1a1420', { fontStyle: 'bold' }).setOrigin(0.5).setAlpha(a);
+      if (art) {
+        const img = this.add.image(x + 36, y + h / 2 + 22, spriteKey(def.id)).setOrigin(0.5, 1).setAlpha(a);
+        img.setScale(Math.min(54 / img.height, 60 / img.width));
+        this.ui.add(img);
+      } else this.label(x + 36, y + h / 2, classAbbr(def), 12, '#1a1420', { fontStyle: 'bold' }).setOrigin(0.5).setAlpha(a);
       this.label(x + 70, y + 9, def.name, def.name.length > 21 ? 12 : 14, TEXT.parchment, { fontStyle: 'bold' }).setAlpha(a);
       this.label(x + 70, y + 29, unitTraits(def).map(t => TRAITS[t].name).join(' · '), 12, TEXT.dim).setAlpha(a);
       this.label(x + 70, y + 48, `${def.cost} gold`, 13, TEXT.gold, { fontStyle: 'bold' }).setAlpha(a);

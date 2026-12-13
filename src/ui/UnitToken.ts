@@ -3,7 +3,7 @@ import { TRAITS } from '../data/traits';
 import { ITEMS } from '../data/items';
 import type { ItemDef, UnitDef } from '../data/types';
 import { COLOR, COST_COLOR } from './theme';
-import { hasSprite, spriteKey } from './sprites';
+import { hasItemArt, hasSprite, itemKey, spriteKey } from './sprites';
 
 export function classAbbr(def: UnitDef): string {
   return def.monster?.abbr ?? TRAITS[def.class].abbr ?? def.class.slice(0, 3).toUpperCase();
@@ -33,6 +33,25 @@ export function drawItemIcon(g: Phaser.GameObjects.Graphics, x: number, y: numbe
 }
 
 /**
+ * An item's pixel-art icon on a dark tile (brass rim for full items, component colour
+ * for components). Returns null when the item has no art, so callers can fall back.
+ */
+export function itemArt(scene: Phaser.Scene, x: number, y: number, size: number, item: ItemDef): Phaser.GameObjects.GameObject[] | null {
+  if (!hasItemArt(scene, item.id)) return null;
+  const g = scene.add.graphics();
+  const h = size / 2, r = Math.max(2, size / 6);
+  g.fillStyle(0x000000, 0.9); g.fillRoundedRect(x - h - 1, y - h - 1, size + 2, size + 2, r);
+  g.fillStyle(0x221c2c, 1); g.fillRoundedRect(x - h, y - h, size, size, r);
+  g.lineStyle(size > 20 ? 2 : 1, item.kind === 'full' ? COLOR.brass : item.color, 1); g.strokeRoundedRect(x - h, y - h, size, size, r);
+  const img = scene.add.image(x, y, itemKey(item.id));
+  img.setScale((size * 0.86) / Math.max(img.width, img.height));
+  return [g, img];
+}
+
+/** Smaller folk stand shorter on the board. */
+const RACE_HEIGHT: Record<string, number> = { gnome: 0.78, dwarf: 0.88, beast: 0.9 };
+
+/**
  * A hero on the board: its pixel-art sprite when art/sprites has one, otherwise a
  * placeholder disc in the race colour, ringed by cost and team colour and labelled with the class.
  */
@@ -60,10 +79,14 @@ export class UnitToken extends Phaser.GameObjects.Container {
       g.fillStyle(COST_COLOR[def.cost], 1); g.fillEllipse(0, by, radius * 1.55, radius * 0.5);
       g.fillStyle(0x1a1420, 0.55); g.fillEllipse(0, by, radius * 1.3, radius * 0.38);
       const img = scene.add.image(0, by + 2, spriteKey(def.id)).setOrigin(0.5, 1);
-      const boss = def.monster && def.cost >= 4 ? 1.2 : 1;
-      img.setScale((radius * 2.2 * boss) / Math.max(img.width, img.height));
+      // Sprites are trimmed to their pixels, so scale by height (capped by width for wide beasts).
+      const k = def.monster ? (def.cost >= 4 ? 1.25 : 1) : (RACE_HEIGHT[def.race] ?? 1);
+      img.setScale(Math.min((radius * 2.5 * k) / img.height, (radius * 3.0 * k) / img.width));
       img.setFlipX(team === 1);
       art.push(img);
+      // Idle: a slow breath from the feet up (Pixel Lab's frame animation lost too much detail to use).
+      const breath = scene.tweens.add({ targets: img, scaleY: img.scaleY * 1.035, duration: 900 + (def.id.length % 5) * 90, yoyo: true, repeat: -1, ease: 'Sine.easeInOut', delay: (def.id.charCodeAt(0) * 37) % 600 });
+      this.once('destroy', () => breath.remove());
     } else {
       g.fillStyle(0x000000, 0.35); g.fillEllipse(0, radius * 0.75, radius * 1.7, radius * 0.6);
       g.fillStyle(teamColor, 1); g.fillCircle(0, 0, radius);
@@ -76,7 +99,12 @@ export class UnitToken extends Phaser.GameObjects.Container {
         fontFamily: 'Trebuchet MS, Verdana, sans-serif', fontSize: classAbbr(def).length > 3 ? '11px' : '13px', fontStyle: 'bold', color: '#1a1420', resolution: 2,
       }).setOrigin(0.5));
     }
-    items.forEach((id, i) => drawItemIcon(over, (i - (items.length - 1) / 2) * 13, radius - 5, 10, ITEMS[id]));
+    const itemImgs: Phaser.GameObjects.GameObject[] = [];
+    items.forEach((id, i) => {
+      const ix = (i - (items.length - 1) / 2) * 16, iy = radius - 3;
+      const a = itemArt(scene, ix, iy, 14, ITEMS[id]);
+      if (a) itemImgs.push(...a); else drawItemIcon(over, ix, iy, 10, ITEMS[id]);
+    });
     const name = scene.add.text(0, radius + 1, shortName(def), {
       fontFamily: 'Trebuchet MS, Verdana, sans-serif', fontSize: '11px', color: '#e8dcc0', stroke: '#000000', strokeThickness: 3, resolution: 2,
     }).setOrigin(0.5, 0);
@@ -86,7 +114,7 @@ export class UnitToken extends Phaser.GameObjects.Container {
     }).setOrigin(0.5, 1);
     this.bars = scene.add.graphics();
     name.setVisible(showName);
-    this.add([g, ...art, over, name, stars, this.bars]);
+    this.add([g, ...art, over, ...itemImgs, name, stars, this.bars]);
     this.setSize(radius * 2, radius * 2);
     if (showBars) this.setBars(1, 0, 0, team);
     scene.add.existing(this);
